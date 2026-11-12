@@ -54,6 +54,9 @@ class EngineConfig:
     # parallel reader's extra (non-reclaimable) whole-shard buffer; "serial" forces the
     # low-memory reclaimable read; "parallel" forces the fast read.
     expert_load: str = "auto"
+    # --shared-expert-banks: back GGUF expert host banks with /dev/shm so parallel instances
+    # on different GPUs share the same physical pages (owner fills once, readers attach).
+    shared_expert_banks: bool = False
     moe_cache_size: int = 0
     moe_cache_rate: float | None = None
     moe_cache_auto: bool = False

@@ -816,6 +816,19 @@ def parse_args(
         ),
     )
 
+    parser.add_argument(
+        "--shared-expert-banks",
+        action="store_true",
+        default=ServerArgs.shared_expert_banks,
+        dest="shared_expert_banks",
+        help=(
+            "Back GGUF MoE expert host banks with /dev/shm so two ft serve instances "
+            "on different GPUs share the same physical pages. The first instance to start "
+            "loads the experts from disk; the second attaches the existing mapping and "
+            "skips the load entirely. Each GPU still runs independent inference and KV cache."
+        ),
+    )
+
     moe_cache_group = parser.add_mutually_exclusive_group()
     moe_cache_group.add_argument(
         "--moe-cache-size",

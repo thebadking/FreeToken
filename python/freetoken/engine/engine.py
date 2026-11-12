@@ -902,6 +902,8 @@ class Engine:
         )
         try:
             with _weight_load_context():
+                import hashlib as _hashlib
+                _shared_key = _hashlib.sha1(config.model_path.encode()).hexdigest()[:16] if getattr(config, "shared_expert_banks", False) else None
                 banks = load_expert_banks(
                     config.model_path,
                     config.model_config,
@@ -911,6 +913,7 @@ class Engine:
                     parallel=expert_parallel,
                     layer_residency=requested_residency,
                     layer_methods=layer_methods,
+                    shared_key=_shared_key,
                 )
         except PinFailed as exc:
             raise RuntimeError(f"{exc}; {_pin_hint(self._host_tables_bytes)}") from exc

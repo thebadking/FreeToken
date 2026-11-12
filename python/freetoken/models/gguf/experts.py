@@ -72,11 +72,19 @@ def _expert_scales(gate_up: list[GgufTensorInfo], down: GgufTensorInfo, experts:
     return out
 
 
-def load_gguf_expert_banks(model_path: str, num_layers: int, *, first_layer: int = 0, dummy: bool = False, device: torch.device | None = None):
-    """``ExpertBanks`` with one bank per (layer, role): pinned host banks for the offload cache, filled from the file and pinned while later layers load, or resident banks on ``device``."""
-    from freetoken.moe.expert_banks import ExpertBanks
-    from freetoken.moe.host_banks import HostBank, PinPipeline
+def load_gguf_expert_banks(model_path: str, num_layers: int, *, first_layer: int = 0, dummy: bool = False, device: torch.device | None = None, shared_key: str | None = None):
+    """``ExpertBanks`` with one bank per (layer, role): pinned host banks for the offload cache, filled from the file and pinned while later layers load, or resident banks on ``device``.
 
+    ``shared_key``: when set, back each host bank with a named file in ``/dev/shm`` so
+    multiple processes (one per GPU) share the same physical pages.  The first process to
+    start is the owner and fills the banks from disk; subsequent ones attach the existing
+    mapping and skip the fill entirely.  Each process still calls cudaHostRegister on its
+    own VA (CUDA allows this).  ``shared_key`` is ignored when ``device`` is not None
+    (resident banks live on-device and cannot be shared this way)."""
+    from freetoken.moe.expert_banks import ExpertBanks
+    from freetoken.moe.host_banks import HostBank, PinPipeline, mark_shm_ready
+
+    use_shm = shared_key is not None and device is None
     index = gguf_tensor_index(model_path)
     scaled = has_expert_scales({name: info.ggml_type for name, info in index.items()})
     # gpt-oss: a bias tensor per expert and role; other families ship none
@@ -86,6 +94,8 @@ def load_gguf_expert_banks(model_path: str, num_layers: int, *, first_layer: int
     sources: dict[str, list[torch.Tensor]] = {role: [] for role in roles}
     tails: dict[str, list[int]] = {role: [] for role in roles}
     tags = []
+    # track (shm_name, bank) pairs for marking ready after the PinPipeline drains
+    _owned_banks: list[tuple[str, HostBank]] = []
     with PinPipeline() if device is None else contextlib.nullcontext() as pins:
         for layer in range(num_layers):
             blk = f"blk.{first_layer + layer}"
@@ -114,18 +124,34 @@ def load_gguf_expert_banks(model_path: str, num_layers: int, *, first_layer: int
             experts = rows[0].shape[0]
             gu_dtype, down_dtype = (torch.bfloat16, torch.bfloat16) if pure_float else (rows[0].dtype, d.dtype)
             if device is None:
-                host = {"gate_up": HostBank(gate_up_shape, gu_dtype), "down": HostBank(tuple(d.shape), down_dtype)}
+                shm_gu = f"{shared_key}_l{layer}_gate_up" if use_shm else None
+                shm_dn = f"{shared_key}_l{layer}_down" if use_shm else None
+                host = {
+                    "gate_up": HostBank(gate_up_shape, gu_dtype, shm_name=shm_gu),
+                    "down": HostBank(tuple(d.shape), down_dtype, shm_name=shm_dn),
+                }
                 if scaled:
-                    host["global"] = HostBank((experts, 4), torch.float32)
+                    shm_gl = f"{shared_key}_l{layer}_global" if use_shm else None
+                    host["global"] = HostBank((experts, 4), torch.float32, shm_name=shm_gl)
                 banks = {role: bank.tensor for role, bank in host.items()}
+                if use_shm:
+                    for role, bank in host.items():
+                        if bank.is_shm_owner:
+                            _owned_banks.append((bank.shm_name, bank))
             else:
+                host = None
                 banks = {
                     "gate_up": _device_bank(gate_up_shape, gate.ggml_type, gate.ne[0], gu_dtype, device),
                     "down": _device_bank(tuple(d.shape), down.ggml_type, down.ne[0], down_dtype, device),
                 }
                 if scaled:
                     banks["global"] = torch.empty(experts, 4, dtype=torch.float32, device=device)
-            if scaled:
+            # determine which banks need filling (owner banks, or all non-shm banks)
+            def _needs_fill(role: str) -> bool:
+                if not use_shm or device is not None:
+                    return True
+                return host[role].is_shm_owner
+            if scaled and _needs_fill("global"):
                 banks["global"].copy_(_expert_scales(parts, down, experts))
             if biased:
                 missing = [f"{blk}.ffn_{p}_exps.bias" for p in ("gate", "up", "down") if f"{blk}.ffn_{p}_exps.bias" not in index]
@@ -146,25 +172,34 @@ def load_gguf_expert_banks(model_path: str, num_layers: int, *, first_layer: int
                         banks[role] = torch.empty_like(rows_bias, device=device)
                     banks[role].copy_(rows_bias)
             if dummy:
-                banks["gate_up"].zero_()
-                banks["down"].zero_()
+                if _needs_fill("gate_up"):
+                    banks["gate_up"].zero_()
+                if _needs_fill("down"):
+                    banks["down"].zero_()
                 if biased:
                     banks["gate_up_bias"].zero_()
                     banks["down_bias"].zero_()
             else:
-                start = 0
-                for r in rows:
-                    banks["gate_up"][:, start : start + r.shape[1]].copy_(r)
-                    start += r.shape[1]
-                banks["down"].copy_(d)
-                for info in (*parts, down):
-                    _drop_page_cache(info)
+                if _needs_fill("gate_up"):
+                    start = 0
+                    for r in rows:
+                        banks["gate_up"][:, start : start + r.shape[1]].copy_(r)
+                        start += r.shape[1]
+                if _needs_fill("down"):
+                    banks["down"].copy_(d)
+                if _needs_fill("gate_up") or _needs_fill("down"):
+                    for info in (*parts, down):
+                        _drop_page_cache(info)
             if device is None:
                 pins(layer, host)
             for role, bank in banks.items():
                 sources[role].append(bank)
+    # mark owned shm banks ready now that PinPipeline has drained and all fills are complete
+    for shm_name, _bank in _owned_banks:
+        mark_shm_ready(shm_name)
     total = sum(t.numel() * t.element_size() for ts in sources.values() for t in ts)
-    logger.info_rank0(f"GGUF expert banks: {num_layers} layers, {total / 2**30:.1f} GiB {'on ' + str(device) if device is not None else 'in host RAM'}")
+    shm_note = " (shared /dev/shm)" if use_shm else ""
+    logger.info_rank0(f"GGUF expert banks: {num_layers} layers, {total / 2**30:.1f} GiB {'on ' + str(device) if device is not None else 'in host RAM'}{shm_note}")
     # the _bias formats are the gguf layouts plus the per-expert bias bank rows (_BANK_SCHEMAS)
     return ExpertBanks(("gguf_scaled" if scaled else "gguf") + ("_bias" if biased else ""), sources, kind=QuantKind.GGUF, kernel="ggml", layout=None, layer_tags=tags, row_tail_bytes=tails)
 

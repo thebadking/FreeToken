@@ -85,6 +85,33 @@ _DEFAULT_CHUNK = 8 << 20
 
 # Hold the mmaps for the process lifetime; the offload cache reads from these banks forever.
 _LIVE_BUFFERS: list[mmap.mmap] = []
+# Hold fds for shared-memory backed banks so the OS keeps the file alive.
+_LIVE_SHM_FDS: list[int] = []
+
+
+def _shm_path(name: str) -> str:
+    return f"/dev/shm/ft_eb_{name}"
+
+
+def _shm_ready_path(name: str) -> str:
+    return f"/dev/shm/ft_eb_{name}.ready"
+
+
+def is_shm_ready(name: str) -> bool:
+    return os.path.exists(_shm_ready_path(name))
+
+
+def mark_shm_ready(name: str) -> None:
+    open(_shm_ready_path(name), "w").close()
+
+
+def unlink_shm(name: str) -> None:
+    for p in (_shm_path(name), _shm_ready_path(name)):
+        try:
+            os.unlink(p)
+        except FileNotFoundError:
+            pass
+
 
 def _env_born_pinned() -> bool | None:
     """``FREETOKEN_BANK_CUDA_ALLOC`` tri-state: unset -> ``None`` (default applies), else the parsed boolean."""
@@ -112,10 +139,10 @@ class HostBank:
 
     The buffer is rounded up to the O_DIRECT block; ``tensor`` views exactly ``nbytes``. ``backing=None`` follows ``FREETOKEN_BANK_CUDA_ALLOC``."""
 
-    __slots__ = ("tensor", "addr", "nbytes", "_buf", "_pinned", "_locked")
+    __slots__ = ("tensor", "addr", "nbytes", "_buf", "_pinned", "_locked", "shm_name", "is_shm_owner")
 
     def __init__(self, shape: tuple[int, ...], dtype: torch.dtype,
-                 *, backing: str | None = None):
+                 *, backing: str | None = None, shm_name: str | None = None):
         if backing is None:
             plan = _requested_residency
             # a plan with non-pinned labels vetoes born-pinned: cudaHostAlloc spends the pin quota the plan exists to save
@@ -125,7 +152,19 @@ class HostBank:
         elsize = torch.empty((), dtype=dtype).element_size()
         self.nbytes = math.prod(shape) * elsize
         asize = ((self.nbytes + _BLK - 1) // _BLK) * _BLK
-        if backing == "cuda":
+        self.shm_name = shm_name
+        if shm_name is not None:
+            # shared file-backed mmap in /dev/shm: multiple processes map the same physical pages
+            self.is_shm_owner = not is_shm_ready(shm_name)
+            fd = os.open(_shm_path(shm_name), os.O_RDWR | os.O_CREAT, 0o600)
+            os.ftruncate(fd, asize)
+            _LIVE_SHM_FDS.append(fd)
+            self._buf = mmap.mmap(fd, asize)
+            _LIVE_BUFFERS.append(self._buf)
+            self.addr = ctypes.addressof(ctypes.c_char.from_buffer(self._buf))
+            self._pinned = False
+        elif backing == "cuda":
+            self.is_shm_owner = False
             from freetoken.kernel.pinned import alloc_pinned_tensor
 
             # direct-IO readers need page alignment, but cudaHostAlloc only guarantees ~512 in practice
@@ -138,6 +177,7 @@ class HostBank:
             assert self.addr % _BLK == 0
             self._pinned = True  # born pinned+mapped; pin() is a no-op
         else:
+            self.is_shm_owner = False
             self._buf = mmap.mmap(-1, asize)  # lazy: address space only, no resident pages yet
             _LIVE_BUFFERS.append(self._buf)
             self.addr = ctypes.addressof(ctypes.c_char.from_buffer(self._buf))
@@ -572,8 +612,11 @@ __all__ = [
     "PinPipeline",
     "alloc_banks",
     "born_pinned_default",
+    "is_shm_ready",
+    "mark_shm_ready",
     "pin_banks",
     "read_file_into",
     "read_range_into",
     "requested_residency",
+    "unlink_shm",
 ]
