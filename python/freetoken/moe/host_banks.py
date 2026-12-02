@@ -142,7 +142,7 @@ class HostBank:
     __slots__ = ("tensor", "addr", "nbytes", "_buf", "_pinned", "_locked", "shm_name", "is_shm_owner")
 
     def __init__(self, shape: tuple[int, ...], dtype: torch.dtype,
-                 *, backing: str | None = None, shm_name: str | None = None):
+                 *, backing: str | None = None, shm_name: str | None = None, create: bool = True):
         if backing is None:
             plan = _requested_residency
             # a plan with non-pinned labels vetoes born-pinned: cudaHostAlloc spends the pin quota the plan exists to save
@@ -154,10 +154,14 @@ class HostBank:
         asize = ((self.nbytes + _BLK - 1) // _BLK) * _BLK
         self.shm_name = shm_name
         if shm_name is not None:
-            # shared file-backed mmap in /dev/shm: multiple processes map the same physical pages
-            self.is_shm_owner = not is_shm_ready(shm_name)
-            fd = os.open(_shm_path(shm_name), os.O_RDWR | os.O_CREAT, 0o600)
-            os.ftruncate(fd, asize)
+            # shared file-backed mmap in /dev/shm: multiple processes map the same physical pages.
+            # Only the claimer sizes the file: ``ftruncate`` discards pages already mapped by another
+            # process, so an attaching process must open the existing bank and map it as-is.
+            self.is_shm_owner = create
+            flags = os.O_RDWR | (os.O_CREAT if create else 0)
+            fd = os.open(_shm_path(shm_name), flags, 0o600)
+            if create:
+                os.ftruncate(fd, asize)
             _LIVE_SHM_FDS.append(fd)
             self._buf = mmap.mmap(fd, asize)
             _LIVE_BUFFERS.append(self._buf)
