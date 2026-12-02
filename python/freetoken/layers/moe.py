@@ -25,6 +25,20 @@ TopK = Tuple[torch.Tensor, torch.Tensor]
 # GPU work) -- a measurement-only escape hatch to A/B the overlap benefit.
 _HYBRID_OVERLAP = os.getenv("FREETOKEN_HYBRID_OVERLAP", "1") != "0"
 
+# Short-prefill sparse path: see OffloadMoELayer.prefill_forward. 0 disables.
+try:
+    _SPARSE_PREFILL_MAX_TOKENS = int(os.getenv("FREETOKEN_SPARSE_PREFILL_MAX_TOKENS", "32"))
+except ValueError:
+    _SPARSE_PREFILL_MAX_TOKENS = 32
+
+
+def _sparse_prefill_tokens(num_tokens: int, cpu_max_tokens: int | None = None) -> bool:
+    if _SPARSE_PREFILL_MAX_TOKENS <= 0 or num_tokens > _SPARSE_PREFILL_MAX_TOKENS:
+        return False
+    if cpu_max_tokens is not None and num_tokens > cpu_max_tokens:
+        return False
+    return True
+
 
 class MoELayer(BaseOP):
     """Resident routed experts.
@@ -217,7 +231,14 @@ class OffloadMoELayer(MoELayer):
         shared branches that need the original input before calling this method.
         """
         ctx = get_global_ctx()
-        if ctx.batch.is_prefill:
+        n = hidden_states.shape[0]
+        cache = getattr(self, "offload_cache", None)
+        cpu_cap = (
+            cache.cpu_executor.max_tokens
+            if cache is not None and getattr(cache, "cpu_executor", None) is not None
+            else None
+        )
+        if ctx.batch.is_prefill and not _sparse_prefill_tokens(n, cpu_cap):
             out = self._prefill_routed(hidden_states, topk_weights, topk_ids)
         else:
             out = self._decode_routed(hidden_states, topk_weights, topk_ids)
@@ -247,6 +268,21 @@ class OffloadMoELayer(MoELayer):
             topk=self.top_k,
             renormalize=self.renormalize,
         )
+        # Short chunks touch far fewer than num_experts rows. Full-layer H2D still
+        # copies every expert (≈46 GiB here) and dominates TTFT on Gen4×8 (~12.5 GiB/s).
+        # Reuse the decode on-demand path below FREETOKEN_SPARSE_PREFILL_MAX_TOKENS
+        # (default 32; 0 disables). Cap at the CPU MoE executor's max_tokens when
+        # hybrid overflow is live (MTP sets that to decode_rows_per_req unless the
+        # engine raised it for sparse prefill).
+        n = hidden_states.shape[0]
+        cache = self.offload_cache
+        cpu_cap = (
+            cache.cpu_executor.max_tokens
+            if cache is not None and cache.cpu_executor is not None
+            else None
+        )
+        if _sparse_prefill_tokens(n, cpu_cap):
+            return self._decode_routed(hidden_states, topk_weights, topk_ids)
         return self._prefill_routed(hidden_states, topk_weights, topk_ids)
 
     # ------------------------------------------------------------------

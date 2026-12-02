@@ -1186,6 +1186,14 @@ class Engine:
         # round a batch up to the largest captured size; cover both.
         max_tokens = max(config.max_running_req, config.cuda_graph_max_bs or 0, *(config.cuda_graph_bs or []), 1)
         max_tokens *= config.decode_rows_per_req
+        # Short-prefill sparse path (FREETOKEN_SPARSE_PREFILL_MAX_TOKENS) reuses the
+        # decode CPU MoE overflow path; size the executor for those token counts too.
+        try:
+            sparse_prefill = int(os.environ.get("FREETOKEN_SPARSE_PREFILL_MAX_TOKENS", "32"))
+        except ValueError:
+            sparse_prefill = 32
+        if sparse_prefill > 0:
+            max_tokens = max(max_tokens, sparse_prefill)
         # Match GraphRunner's explicit-size precedence, including an empty list.
         if config.cuda_graph_bs is not None:
             graph_enabled = bool(config.cuda_graph_bs)
