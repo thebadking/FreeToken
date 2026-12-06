@@ -231,7 +231,7 @@ def load_gguf_expert_banks(model_path: str, num_layers: int, *, first_layer: int
                 host = None
                 banks = {
                     "gate_up": _device_bank(gate_up_shape, gate.ggml_type, gate.ne[0], gu_dtype, device),
-                    "down": _device_bank(tuple(d.shape), down.ggml_type, down.ne[0], down_dtype, device),
+                    "down": _device_bank((down.ne[2], down.ne[1], down.nbytes // (down.ne[2] * down.ne[1])), down.ggml_type, down.ne[0], down_dtype, device),
                 }
                 if scaled:
                     banks["global"] = torch.empty(experts, 4, dtype=torch.float32, device=device)
