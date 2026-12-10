@@ -79,7 +79,7 @@ class ChatCompletionRequest(BaseModel):
     # with --enable-timings-report; extra="allow" used to swallow it).
     timings_per_token: bool = False
     stop: str | list[str] | None = None
-    presence_penalty: float = Field(default=0.0, ge=-2.0, le=2.0, allow_inf_nan=False)
+    presence_penalty: float | None = Field(default=None, ge=-2.0, le=2.0, allow_inf_nan=False)
     frequency_penalty: float = Field(default=0.0, ge=-2.0, le=2.0, allow_inf_nan=False)
     chat_template_kwargs: dict[str, Any] = Field(default_factory=dict)
     reasoning_effort: str | None = None
@@ -123,7 +123,7 @@ class CompletionRequest(BaseModel):
     # with --enable-timings-report; extra="allow" used to swallow it).
     timings_per_token: bool = False
     stop: str | list[str] | None = None
-    presence_penalty: float = Field(default=0.0, ge=-2.0, le=2.0, allow_inf_nan=False)
+    presence_penalty: float | None = Field(default=None, ge=-2.0, le=2.0, allow_inf_nan=False)
     frequency_penalty: float = Field(default=0.0, ge=-2.0, le=2.0, allow_inf_nan=False)
     ignore_eos: bool = False
     logprobs: int | None = None

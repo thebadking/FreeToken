@@ -58,6 +58,8 @@ class ServerArgs(SchedulerConfig):
     reasoning_budget: int | None = None
     # Default min_p for requests that omit it. None = off.
     min_p: float | None = None
+    # Default presence penalty for requests that omit one. None = 0.
+    presence_penalty: float | None = None
     # Default max output (decode) tokens for a request that omits one. None falls back to the
     # adapter's built-in default (32k).
     max_output_tokens: int | None = None
@@ -647,6 +649,13 @@ def parse_args(
         default=ServerArgs.anthropic_inline_system,
         help="Preserve inline system instructions when supported by the renderer, "
         "or fold them into nearby user/tool content without hoisting the prompt prefix.",
+    )
+
+    parser.add_argument(
+        "--presence-penalty",
+        type=float,
+        default=ServerArgs.presence_penalty,
+        help="Default presence penalty for requests that omit one.",
     )
 
     parser.add_argument(

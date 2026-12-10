@@ -1050,6 +1050,8 @@ def run_api_server(config: ServerArgs, start_backend: Callable[[], "Any"], run_s
 
     if config.sampling_defaults == "model" and not config.use_dummy_weight:
         _MODEL_SAMPLING = load_generation_sampling(config.model_path)
+    if config.presence_penalty is not None:
+        _MODEL_SAMPLING = {**_MODEL_SAMPLING, "presence_penalty": config.presence_penalty}
     if config.min_p is not None:
         _MODEL_SAMPLING = {**_MODEL_SAMPLING, "min_p": config.min_p}
     if config.reasoning_budget is not None and config.reasoning_budget >= 0:

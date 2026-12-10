@@ -229,7 +229,7 @@ def resolve_sampling(
     model_sampling: dict[str, Any],
     stop: str | list[str] | None = None,
     default_max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
-    presence_penalty: float = 0.0,
+    presence_penalty: float | None = None,
     frequency_penalty: float = 0.0,
     timings_per_token: bool = False,
     thinking_budget: int | None = None,
@@ -256,7 +256,7 @@ def resolve_sampling(
         top_p=pick(top_p, "top_p", 1.0),
         min_p=pick(min_p, "min_p", 0.0),
         stop_strs=[s for s in stop_list if s],  # drop empty strings (would match everything)
-        presence_penalty=presence_penalty,
+        presence_penalty=pick(presence_penalty, "presence_penalty", 0.0),
         frequency_penalty=frequency_penalty,
         timings_per_token=timings_per_token,
         thinking_budget=thinking_budget if thinking_budget is not None else model_sampling.get("thinking_budget"),
