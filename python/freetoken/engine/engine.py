@@ -668,6 +668,7 @@ class Engine:
 
         # ======================= Sampler initialization ========================
         self.sampler = Sampler(self.device, config.model_config.vocab_size)
+        self.sampler.think_ids = self._think_token_ids(config)
 
         # padded rows replay this request, so it carries one token per decode row
         self.dummy_req = Req(
@@ -1459,6 +1460,22 @@ class Engine:
             self.spec.capture_graphs(runner.graph_bs_list, runner.graph_pool)
         return runner
 
+    @staticmethod
+    def _think_token_ids(config) -> tuple[int, int] | None:
+        """(<think>, </think>) when both are single tokens of the vocabulary, else None and reasoning budgets are inert."""
+        try:
+            from freetoken.utils.hf import load_tokenizer
+
+            tok = load_tokenizer(config.model_path)
+            ids = tok.convert_tokens_to_ids(["<think>", "</think>"])
+        except Exception as e:  # noqa: BLE001 -- a tokenizer-less or unusual checkpoint just has no budget
+            logger.warning("reasoning budget unavailable: no <think> tokens (%s)", e)
+            return None
+        unk = getattr(tok, "unk_token_id", None)
+        if any(i is None or i == unk for i in ids):
+            return None
+        return int(ids[0]), int(ids[1])
+
     def _prepare_verify_batch(self, batch: Batch) -> None:
         batch.features = self.spec.feature_sink(batch)
 
@@ -1469,6 +1486,8 @@ class Engine:
         for req, n, tokens in zip(reqs, counts, out):
             if req.output_token_counts is not None:
                 req.output_token_counts.scatter_add_(0, tokens[:n], req.output_token_counts.new_ones(n))
+            if req.think_state is not None:
+                self.sampler.advance_think(req.think_state, tokens[:n])
 
     def _spec_budget(self, config) -> tuple[int, int]:
         """(fixed bytes, draft KV bytes per page) speculative decoding adds next to the KV pool."""

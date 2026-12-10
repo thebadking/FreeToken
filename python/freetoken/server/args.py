@@ -54,6 +54,8 @@ class ServerArgs(SchedulerConfig):
     # "model": fill unspecified request sampling params from generation_config.json
     # (temperature/top_k/top_p), like sglang. "none": use framework defaults only.
     sampling_defaults: str = "model"
+    # Max reasoning tokens per request before </think> is forced. None = unlimited.
+    reasoning_budget: int | None = None
     # Default max output (decode) tokens for a request that omits one. None falls back to the
     # adapter's built-in default (32k).
     max_output_tokens: int | None = None
@@ -643,6 +645,17 @@ def parse_args(
         default=ServerArgs.anthropic_inline_system,
         help="Preserve inline system instructions when supported by the renderer, "
         "or fold them into nearby user/tool content without hoisting the prompt prefix.",
+    )
+
+    parser.add_argument(
+        "--reasoning-budget",
+        type=int,
+        default=ServerArgs.reasoning_budget,
+        help=(
+            "Cap reasoning at N tokens per request: once spent without closing, </think> is "
+            "forced so the model answers instead of looping. Requests can override it with "
+            "thinking_budget. Unset = unlimited."
+        ),
     )
 
     parser.add_argument(
