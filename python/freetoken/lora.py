@@ -1,6 +1,6 @@
 """Runtime LoRA for the Qwen4 experimental model (HF adapter names, rank-r A/B pairs).
 
-Enabled with FT_LORA=/path/adapter.safetensors (FT_LORA_SCALE multiplies alpha/r). Each pair adds
+Enabled with FT_LORA=/path/a.safetensors[:scale],/path/b.safetensors[:scale] (FT_LORA_SCALE is the default scale; each pair is multiplied by alpha/r). Each pair adds
 scale * (x @ A.T) @ B.T to a row slice of the fused projection's output; the base weights stay as loaded.
 """
 

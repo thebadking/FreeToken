@@ -750,7 +750,9 @@ class Engine:
         if os.environ.get("FT_LORA"):
             from freetoken.lora import attach_lora
 
-            attach_lora(self.model, os.environ["FT_LORA"], self.device, float(os.environ.get("FT_LORA_SCALE", "1.0")))
+            for spec in filter(None, os.environ["FT_LORA"].split(",")):
+                path, _, scale = spec.partition(":")
+                attach_lora(self.model, path, self.device, float(scale or os.environ.get("FT_LORA_SCALE", "1.0")))
         if resident:
             self._load_resident_experts(config, resident)
 
