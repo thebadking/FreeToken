@@ -48,7 +48,13 @@ class _LinearTPImpl(BaseOP):
         self.quant_method.finalize(self)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.quant_method.apply(self, x)
+        y = self.quant_method.apply(self, x)
+        lora = getattr(self, "_lora", None)
+        if lora:
+            y = y.clone() if not y.is_contiguous() else y
+            for start, end, a, b, scale in lora:
+                y[..., start:end] += ((x @ a.t()) @ b.t()) * scale
+        return y
 
 
 class LinearReplicated(_LinearTPImpl):

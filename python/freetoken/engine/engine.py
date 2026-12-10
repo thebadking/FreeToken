@@ -747,6 +747,10 @@ class Engine:
         if config.speculative_algorithm is not None:
             _spec_runner().prepare_target(config, self.model)
         finalize_quant(self.model)
+        if os.environ.get("FT_LORA"):
+            from freetoken.lora import attach_lora
+
+            attach_lora(self.model, os.environ["FT_LORA"], self.device, float(os.environ.get("FT_LORA_SCALE", "1.0")))
         if resident:
             self._load_resident_experts(config, resident)
 
