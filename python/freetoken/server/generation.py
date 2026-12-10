@@ -233,6 +233,7 @@ def resolve_sampling(
     frequency_penalty: float = 0.0,
     timings_per_token: bool = False,
     thinking_budget: int | None = None,
+    min_p: float | None = None,
 ) -> SamplingParams:
     """Map a protocol's sampling fields onto the engine's neutral SamplingParams,
     filling unspecified fields from the checkpoint's recommended defaults."""
@@ -253,6 +254,7 @@ def resolve_sampling(
         temperature=pick(temperature, "temperature", 0.0),
         top_k=pick(top_k, "top_k", -1),
         top_p=pick(top_p, "top_p", 1.0),
+        min_p=pick(min_p, "min_p", 0.0),
         stop_strs=[s for s in stop_list if s],  # drop empty strings (would match everything)
         presence_penalty=presence_penalty,
         frequency_penalty=frequency_penalty,

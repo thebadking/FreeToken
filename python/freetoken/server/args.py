@@ -56,6 +56,8 @@ class ServerArgs(SchedulerConfig):
     sampling_defaults: str = "model"
     # Max reasoning tokens per request before </think> is forced. None = unlimited.
     reasoning_budget: int | None = None
+    # Default min_p for requests that omit it. None = off.
+    min_p: float | None = None
     # Default max output (decode) tokens for a request that omits one. None falls back to the
     # adapter's built-in default (32k).
     max_output_tokens: int | None = None
@@ -645,6 +647,13 @@ def parse_args(
         default=ServerArgs.anthropic_inline_system,
         help="Preserve inline system instructions when supported by the renderer, "
         "or fold them into nearby user/tool content without hoisting the prompt prefix.",
+    )
+
+    parser.add_argument(
+        "--min-p",
+        type=float,
+        default=ServerArgs.min_p,
+        help="Default min_p for requests that omit it: drop tokens below min_p times the top token's probability.",
     )
 
     parser.add_argument(

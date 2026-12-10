@@ -87,6 +87,7 @@ def chat_request_to_genspec(
             frequency_penalty=req.frequency_penalty,
             timings_per_token=timings_per_token,
             thinking_budget=req.thinking_budget,
+            min_p=req.min_p,
         ),
         chat_template_kwargs=ctk,
         template_tools=_tools_for_template(req),
@@ -640,6 +641,7 @@ def _resolve_sampling(
         frequency_penalty=req.frequency_penalty,
         timings_per_token=timings_per_token,
         thinking_budget=getattr(req, "thinking_budget", None),
+        min_p=getattr(req, "min_p", None),
     )
 
 

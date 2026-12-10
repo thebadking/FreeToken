@@ -15,6 +15,7 @@ class BatchSamplingArgs:
     temperatures: torch.Tensor | None
     top_k: torch.Tensor | None = None
     top_p: torch.Tensor | None = None
+    min_p: torch.Tensor | None = None
     greedy_mask: torch.Tensor | None = None
     penalties: list[tuple[int, torch.Tensor, float, float]] = field(default_factory=list)
     # (row, req.think_state, budget) for rows whose reasoning is capped
@@ -36,14 +37,24 @@ def sampling_module():
     return sampling
 
 
+def apply_min_p(probs: torch.Tensor, min_p: torch.Tensor) -> torch.Tensor:
+    """Zero tokens below min_p * the row's top probability and renormalize; rows with min_p 0 are unchanged."""
+    keep = probs >= (min_p.unsqueeze(1) * probs.amax(dim=-1, keepdim=True))
+    probs = probs * keep
+    return probs / probs.sum(dim=-1, keepdim=True)
+
+
 def sample_impl(
     logits: torch.Tensor,
     temperatures: torch.Tensor,
     top_k: torch.Tensor | int | None,
     top_p: torch.Tensor | float | None,
+    min_p: torch.Tensor | None = None,
 ) -> torch.Tensor:
     sampling = sampling_module()
     probs = sampling.softmax(logits, temperatures, enable_pdl=is_sm90_supported())
+    if min_p is not None:
+        probs = apply_min_p(probs, min_p)
     if top_k is None and top_p is None:
         return sampling.sampling_from_probs(probs)
 
@@ -110,6 +121,8 @@ class Sampler:
             for p, g in zip(params, is_greedy)
         ]
         temperatures = make_device_tensor(ts, torch.float32, self.device)
+        min_ps = [0.0 if g else min(max(p.min_p, 0.0), 1.0) for p, g in zip(params, is_greedy)]
+        min_p = make_device_tensor(min_ps, torch.float32, self.device) if any(min_ps) else None
         top_k, top_p = None, None
         if any(k != self.vocab_size for k in top_ks):
             top_k = make_device_tensor(top_ks, torch.int32, self.device)
@@ -119,7 +132,7 @@ class Sampler:
             make_device_tensor(is_greedy, torch.bool, self.device) if any(is_greedy) else None
         )
         return BatchSamplingArgs(
-            temperatures, top_k=top_k, top_p=top_p, greedy_mask=greedy_mask, penalties=penalties, budgets=budgets
+            temperatures, top_k=top_k, top_p=top_p, min_p=min_p, greedy_mask=greedy_mask, penalties=penalties, budgets=budgets
         )
 
     @nvtx_annotate("Sampler")
@@ -134,7 +147,7 @@ class Sampler:
             if args.temperatures is None:  # greedy sampling
                 tokens = torch.argmax(logits, dim=-1)
             else:
-                tokens = sample_impl(logits.float(), args.temperatures, args.top_k, args.top_p)
+                tokens = sample_impl(logits.float(), args.temperatures, args.top_k, args.top_p, args.min_p)
                 if args.greedy_mask is not None:
                     # Mixed batches still run probability sampling for all rows, but
                     # greedy rows must follow argmax's deterministic tie-breaking.
@@ -167,7 +180,7 @@ class Sampler:
         def rows(t: torch.Tensor | None) -> torch.Tensor | None:
             return None if t is None else t.repeat_interleave(width)
 
-        tokens = sample_impl(logits.float(), rows(args.temperatures), rows(args.top_k), rows(args.top_p))
+        tokens = sample_impl(logits.float(), rows(args.temperatures), rows(args.top_k), rows(args.top_p), rows(args.min_p))
         if args.greedy_mask is not None:
             greedy_tokens = torch.argmax(logits, dim=-1).to(tokens.dtype)
             tokens = torch.where(rows(args.greedy_mask), greedy_tokens, tokens)
@@ -187,6 +200,8 @@ class Sampler:
         probs = sampling.softmax(logits.float(), args.temperatures.repeat_interleave(width), enable_pdl=is_sm90_supported())
         # frees the penalized copy before the renorms allocate theirs
         del logits
+        if args.min_p is not None:
+            probs = apply_min_p(probs, args.min_p.repeat_interleave(width))
         if args.top_k is not None:
             probs = sampling.top_k_renorm_probs(probs, args.top_k.repeat_interleave(width))
         if args.top_p is not None:

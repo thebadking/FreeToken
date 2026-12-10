@@ -85,6 +85,7 @@ class ChatCompletionRequest(BaseModel):
     reasoning_effort: str | None = None
     # Cap on reasoning tokens before </think> is forced; overrides --reasoning-budget.
     thinking_budget: int | None = None
+    min_p: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     # DeepSeek-wire thinking toggle ({"type": "enabled"|"disabled"}). Any so a
     # foreign shape stays ignored (extra="allow" swallowed it before this field
     # existed) instead of becoming a bare 422 at the route boundary; the handler
