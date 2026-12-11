@@ -119,6 +119,22 @@ def _layer_types(text: Any) -> list[str]:
     ]
 
 
+def _loop_moe_order(num_layers: int) -> Tuple[int, ...]:
+    """Prefill MoE call order of a looped forward (FT_LOOP_CKPT): layers 12..27 run T times, so the offload cache's overlap prefill
+    must stage the next call's layer in execution order. Empty (ascending, once each) when the loop is off."""
+    import os
+
+    if not os.environ.get("FT_LOOP_CKPT"):
+        return ()
+    from .looped import CORE_END, CORE_START
+
+    t = int(os.environ.get("FT_LOOP_T", "3"))
+    if os.environ.get("FT_LOOP_ADAPTIVE", "1").lower() not in ("0", "false", "no", "off") and t == 3:
+        t = 3
+    return tuple(range(CORE_START)) + tuple(range(CORE_START, CORE_END)) * t + tuple(range(CORE_END, num_layers))
+
+
+
 def parse_config(hf_config: Any) -> ModelConfig:
     text = getattr(hf_config, "text_config", hf_config)
 
@@ -265,6 +281,7 @@ def parse_config(hf_config: Any) -> ModelConfig:
         expert_quant=expert_quant,
         qwen4_args=qwen4_args,
         slot_states=ple_slot_states(qwen4_args),
+        moe_layer_order=_loop_moe_order(int(text.num_hidden_layers)),
     )
 
 

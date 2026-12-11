@@ -15,6 +15,7 @@ immediate combine::
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, List
 
 import torch
@@ -146,7 +147,12 @@ class Qwen4ExpModel(BaseOP):
         if features is not None:
             # a draft reads the residual streams before the final mix
             features.final_hidden(hidden)
-        return self.hyper_connection_mixer.mix(hidden)[0]
+        out = self.hyper_connection_mixer.mix(hidden)[0]
+        dump = os.environ.get("FT_DUMP_HIDDEN")  # debug: save the first prefill's final hidden states for numerical comparison
+        if dump and out.shape[0] >= 64 and not getattr(self, "_dumped", False):
+            torch.save(out.float().cpu(), dump)
+            self._dumped = True
+        return out
 
 
 class Qwen4ExpForCausalLM(BaseLLMModel):
