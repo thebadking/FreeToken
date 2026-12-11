@@ -26,6 +26,7 @@ from freetoken.utils import nvtx_annotate
 from .attention import Qwen4ExpAttention
 from .config import PLE_NGRAM_STATE
 from .hc import GatedResidual
+from .looped import CORE_END, CORE_START, LoopRuntime
 from .moe import Qwen4ExpMoE
 from .ple import PLELayer
 from freetoken.models.blocks import embed_input_ids
@@ -106,6 +107,8 @@ class Qwen4ExpModel(BaseOP):
         self.hyper_connection_mixer = GatedResidual(config, use_combine=False, prefix=f"{prefix}.hyper_connection_mixer")
         # plain tuple (not an OP child), so it never shows up in the state dict
         self._ple = tuple(layer.ple for layer in self.layers.op_list if layer.ple is not None)
+        # optional Adaptive-Looped-Qwen4 runtime (FT_LOOP_CKPT); plain object, never an OP child
+        self._loop = LoopRuntime.from_env()
 
     @property
     def ple_layers(self) -> List[PLELayer]:
@@ -124,7 +127,12 @@ class Qwen4ExpModel(BaseOP):
                 ple.start_prefetch(batch, meta)
         features = batch.features
         wanted = features.wanted_layers if features is not None else ()
+        loop = self._loop
         for i, layer in enumerate(self.layers.op_list):
+            if loop is not None and CORE_START <= i < CORE_END:
+                if i == CORE_START:
+                    hidden = loop.run_core(self.layers.op_list, hidden, batch, get_global_ctx())
+                continue
             hidden = layer.forward(hidden, batch)
             if i in wanted:
                 features.layer_output(i, hidden, num_streams=self.hc_count)
