@@ -234,6 +234,7 @@ def resolve_sampling(
     timings_per_token: bool = False,
     thinking_budget: int | None = None,
     min_p: float | None = None,
+    reasoning_effort: str | None = None,
 ) -> SamplingParams:
     """Map a protocol's sampling fields onto the engine's neutral SamplingParams,
     filling unspecified fields from the checkpoint's recommended defaults."""
@@ -241,6 +242,12 @@ def resolve_sampling(
     def pick(value, key, framework):
         return value if value is not None else model_sampling.get(key, framework)
 
+    spiral = model_sampling.get("anti_spiral")
+    spiral_start, spiral_max = None, 0.0
+    if spiral:
+        low, high, xhigh, spiral_max = spiral
+        effort = (reasoning_effort or "high").strip().lower()
+        spiral_start = low if effort == "low" else xhigh if effort == "xhigh" else high
     stop_list = [stop] if isinstance(stop, str) else list(stop or [])
     # `is not None`, not truthiness: an explicit max_tokens=0 must not read as "unset" and
     # silently become the 32k default. The engine cannot serve a zero-token budget either
@@ -260,6 +267,8 @@ def resolve_sampling(
         frequency_penalty=frequency_penalty,
         timings_per_token=timings_per_token,
         thinking_budget=thinking_budget if thinking_budget is not None else model_sampling.get("thinking_budget"),
+        spiral_start=spiral_start,
+        spiral_max=spiral_max,
     )
 
 

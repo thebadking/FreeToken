@@ -58,6 +58,8 @@ class ServerArgs(SchedulerConfig):
     reasoning_budget: int | None = None
     # Default min_p for requests that omit it. None = off.
     min_p: float | None = None
+    # Soft </think> ramp: "low,high,xhigh,max" = start tokens per reasoning effort and the final logit bias. None = off.
+    anti_spiral: str | None = None
     # Default presence penalty for requests that omit one. None = 0.
     presence_penalty: float | None = None
     # Default max output (decode) tokens for a request that omits one. None falls back to the
@@ -656,6 +658,13 @@ def parse_args(
         type=float,
         default=ServerArgs.presence_penalty,
         help="Default presence penalty for requests that omit one.",
+    )
+
+    parser.add_argument(
+        "--anti-spiral",
+        type=str,
+        default=ServerArgs.anti_spiral,
+        help="Soft </think> ramp as low,high,xhigh,max (e.g. 800,5000,19500,24): past the start length for the request's effort, the </think> logit gains a bias rising 0 -> +6 -> max.",
     )
 
     parser.add_argument(

@@ -20,6 +20,10 @@ class BatchSamplingArgs:
     penalties: list[tuple[int, torch.Tensor, float, float]] = field(default_factory=list)
     # (row, req.think_state, budget) for rows whose reasoning is capped
     budgets: list[tuple[int, torch.Tensor, int]] = field(default_factory=list)
+    # (row, req.think_state, start, max_bias) for rows with the soft </think> ramp
+    spirals: list[tuple[int, torch.Tensor, int, float]] = field(default_factory=list)
+    # every row whose reasoning is tracked, so each counter advances once per committed token
+    think_rows: dict[int, torch.Tensor] = field(default_factory=dict)
 
 
 def make_device_tensor(data: List, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
@@ -92,10 +96,17 @@ class Sampler:
         is_greedy = [p.is_greedy for p in params]
         penalties = []
         budgets = []
+        spirals = []
+        think_rows = {}
         for row, req in enumerate(batch.reqs):
             p = req.sampling_params
-            if self.think_ids is not None and p.thinking_budget is not None and p.thinking_budget >= 0 and req.can_decode:
-                budgets.append((row, self._think_state(req), p.thinking_budget))
+            if self.think_ids is not None and req.can_decode:
+                if p.thinking_budget is not None and p.thinking_budget >= 0:
+                    budgets.append((row, self._think_state(req), p.thinking_budget))
+                    think_rows[row] = req.think_state
+                if p.spiral_start and p.spiral_max > 0:
+                    spirals.append((row, self._think_state(req), p.spiral_start, p.spiral_max))
+                    think_rows[row] = req.think_state
             if not (p.presence_penalty or p.frequency_penalty) or not req.can_decode:
                 continue
             if req.output_token_counts is None:
@@ -106,7 +117,7 @@ class Sampler:
                 (row, req.output_token_counts, p.presence_penalty, p.frequency_penalty)
             )
         if all(is_greedy):
-            return BatchSamplingArgs(temperatures=None, penalties=penalties, budgets=budgets)
+            return BatchSamplingArgs(temperatures=None, penalties=penalties, budgets=budgets, spirals=spirals, think_rows=think_rows)
 
         MIN_P = MIN_T = 1e-6
         # Greedy outputs are selected explicitly in sample(); use neutral sampling
@@ -132,17 +143,17 @@ class Sampler:
             make_device_tensor(is_greedy, torch.bool, self.device) if any(is_greedy) else None
         )
         return BatchSamplingArgs(
-            temperatures, top_k=top_k, top_p=top_p, min_p=min_p, greedy_mask=greedy_mask, penalties=penalties, budgets=budgets
+            temperatures, top_k=top_k, top_p=top_p, min_p=min_p, greedy_mask=greedy_mask, penalties=penalties, budgets=budgets, spirals=spirals, think_rows=think_rows
         )
 
     @nvtx_annotate("Sampler")
     def sample(self, logits: torch.Tensor, args: BatchSamplingArgs) -> torch.Tensor:
         with torch.cuda.nvtx.range("Sampler"):
-            if args.penalties or args.budgets:
+            if args.penalties or args.budgets or args.spirals:
                 logits = logits.float().clone()
             for row, counts, presence, frequency in args.penalties:
                 logits[row] -= frequency * counts + presence * (counts > 0)
-            if args.budgets:
+            if args.budgets or args.spirals:
                 self._force_think_end(logits, args, None)
             if args.temperatures is None:  # greedy sampling
                 tokens = torch.argmax(logits, dim=-1)
@@ -159,7 +170,7 @@ class Sampler:
                 counts.scatter_add_(
                     0, tokens[row : row + 1].long(), counts.new_ones(1)
                 )
-            for row, state, _ in args.budgets:
+            for row, state in args.think_rows.items():
                 self.advance_think(state, tokens[row : row + 1])
             return tokens
 
@@ -172,7 +183,7 @@ class Sampler:
         width = k + 1
         if args.penalties:
             logits = self._penalize_rows(logits, args, drafts)
-        if args.budgets:
+        if args.budgets or args.spirals:
             logits = self._force_think_end(logits.float().clone() if not args.penalties else logits, args, drafts)
         if args.temperatures is None:
             return torch.argmax(logits, dim=-1)
@@ -194,7 +205,7 @@ class Sampler:
         width = drafts.shape[1] + 1
         if args.penalties:
             logits = self._penalize_rows(logits, args, drafts)
-        if args.budgets:
+        if args.budgets or args.spirals:
             logits = self._force_think_end(logits.float().clone() if not args.penalties else logits, args, drafts)
         top = None if args.greedy_mask is None else torch.argmax(logits, dim=-1, keepdim=True)
         probs = sampling.softmax(logits.float(), args.temperatures.repeat_interleave(width), enable_pdl=is_sm90_supported())
@@ -232,6 +243,19 @@ class Sampler:
             block = logits[row * width : (row + 1) * width]
             block.masked_fill_(force.unsqueeze(1), float("-inf"))
             block[:, end] = torch.where(force, 0.0, block[:, end])
+        for row, state, start, max_bias in args.spirals:
+            used = (state[0] + offs).float()
+            closed = state[1] > 0
+            if drafts is not None and width > 1:
+                seen = torch.cat([offs.new_zeros(1), (drafts[row] == end).cumsum(0)]) > 0
+                closed = closed | seen
+            span = max(256.0, 0.45 * start)
+            over = (used - start).clamp(min=0)
+            gentle = min(6.0, max_bias)
+            frac2 = ((over - span) / span).clamp(0, 1)
+            bias = torch.where(over <= span, gentle * over / span, gentle + (max_bias - gentle) * frac2 * frac2)
+            bias = torch.where(closed, torch.zeros_like(bias), bias)
+            logits[row * width : (row + 1) * width, end] += bias
         return logits
 
     def _penalize_rows(self, logits: torch.Tensor, args: BatchSamplingArgs, drafts: torch.Tensor) -> torch.Tensor:

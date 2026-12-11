@@ -30,6 +30,9 @@ class SamplingParams:
     frequency_penalty: float = 0.0
     # Max reasoning tokens before the sampler forces </think>; None or negative = unlimited.
     thinking_budget: int | None = None
+    # Soft </think> pull: after spiral_start reasoning tokens the </think> logit gains a bias that rises 0 -> +6 -> spiral_max.
+    spiral_start: int | None = None
+    spiral_max: float = 0.0
     # Stamp the ReqStats snapshot on every reply, not just the terminal one (llama.cpp's
     # timings_per_token; the API layer has already ANDed it with --enable-timings-report).
     timings_per_token: bool = False
