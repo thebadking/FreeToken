@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 
 from typing import TYPE_CHECKING, List, NamedTuple, NoReturn, Set, Tuple, TypeAlias
@@ -133,6 +134,9 @@ class Scheduler(SchedulerIOMixin):
         # Loop breaker: FT_LOOP_BREAK="window,threshold,min_tokens" (e.g. 384,0.6,600). When the last `window` reasoning tokens are >= threshold made of
         # 8-grams already seen in this request's output, switch on the soft </think> bias for that request, so the model leaves its loop and acts.
         self._lb = None
+        # Stall detector: the last 12 reasoning lines are >= 60% bare announcements of an action ("Let me do it", "OK", "Running"). The model has already
+        # decided; close the thought at once so the next tokens are the tool call. Needs FT_LOOP_BREAK on.
+        self._lb_intent = re.compile(r"^(ok|okay|here( goes)?|running|executing|doing it|go|now|right|alright|sure|yes|let me (do|run|execute|try|go|start|proceed|grep|read|check|find|look|open|view|fetch|call)\b.*|i'll (do|run|execute|try|go|start|proceed|grep|read|check|find|look|open)\b.*|let's (do|go|run|try)\b.*)[.!:]?$")
         _lb_env = os.environ.get("FT_LOOP_BREAK")
         if _lb_env:
             try:
@@ -506,6 +510,14 @@ class Scheduler(SchedulerIOMixin):
             if g not in seen: new += 1
             seen.add(g)
         nov = new / max(1, W - 4); sp = req.sampling_params
+        if not getattr(req, "_lb_stall", False) and n_out >= getattr(req, "_lb_snext", 0):
+            req._lb_snext = n_out + 64
+            lines = [l.strip().lower() for l in self.tokenizer.decode(ids[-1500:]).split("\n") if l.strip()][1:]
+            if len(lines) >= 12:
+                last = lines[-12:]; share = sum(1 for l in last if len(l.split()) <= 9 and self._lb_intent.match(l)) / 12
+                if share >= 0.6:
+                    req._lb_stall = True; sp.spiral_max = max(sp.spiral_max, 12.0); sp.spiral_start = n_out if req.think_state is not None else 1
+                    logger.warning("loop breaker stall: uid %s at %d tokens, intent share %.2f -> </think> ramp", getattr(req, "uid", "?"), n_out, share)
         if nov < THR:
             sev = min(1.0, (THR - nov) / THR)
             if not req._lb_active:
