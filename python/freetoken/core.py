@@ -36,6 +36,8 @@ class SamplingParams:
     # Stamp the ReqStats snapshot on every reply, not just the terminal one (llama.cpp's
     # timings_per_token; the API layer has already ANDed it with --enable-timings-report).
     timings_per_token: bool = False
+    # Per-token logprobs: -1 off; k >= 0 returns the sampled token's logprob and the top-k alternatives (raw model distribution, before penalties and biases).
+    logprobs: int = -1
 
     @property
     def is_greedy(self) -> bool:

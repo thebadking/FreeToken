@@ -38,6 +38,14 @@ from freetoken.utils import (
 )
 
 
+def _lp_text(tokenizer, lps):
+    """Token ids of a logprobs payload turned into the text pieces the OpenAI wire carries."""
+    if not lps:
+        return None
+    dec = lambda i: tokenizer.decode([i])
+    return [[dec(t), lp, [[dec(a), al] for a, al in alts]] for t, lp, alts in lps]
+
+
 def _unwrap_msg(msg: BaseTokenizerMsg) -> List[BaseTokenizerMsg]:
     if isinstance(msg, BatchTokenizerMsg):
         return msg.data
@@ -245,6 +253,7 @@ def tokenize_worker(
                         swa_total_tokens=msg.swa_total_tokens,
                         gpu_mem_bytes=msg.gpu_mem_bytes,
                         timings=msg.timings,
+                        logprobs=_lp_text(detokenize_manager.tokenizer, msg.logprobs),
                     )
                     for msg, reply in zip(detokenize_msg, replies, strict=True)
                 ]

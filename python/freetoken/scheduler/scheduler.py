@@ -352,6 +352,7 @@ class Scheduler(SchedulerIOMixin):
 
         batch, output = last_data[0].batch, last_data[1]
         _, next_tokens_cpu, copy_done = output[:3]
+        lp_host = output[3] if len(output) > 3 else None
         copy_done.synchronize()
         # tokens are on the host from here: the per-request timings' token stamps
         now = time.perf_counter()
@@ -388,7 +389,7 @@ class Scheduler(SchedulerIOMixin):
                         # are freed below/already; shipping this token would append past the
                         # client's terminal reply.
                         continue
-                    msg, _ = self._commit_tokens(req, next_tokens_cpu[i : i + 1])
+                    msg, _ = self._commit_tokens(req, next_tokens_cpu[i : i + 1], lp_host[i : i + 1] if lp_host is not None else None)
                     req.stats.stamp_token(now)
                     reply.append(msg)
                     # a timings_per_token request gets the snapshot on every reply, growing
@@ -453,7 +454,7 @@ class Scheduler(SchedulerIOMixin):
             assert not req.aborted, "a verify batch drained an aborted request"
             cached = req.cached_len
             emitted = int(output.emitted_cpu[i])
-            msg, n = self._commit_tokens(req, output.next_tokens_cpu[i, : emitted + 1])
+            msg, n = self._commit_tokens(req, output.next_tokens_cpu[i, : emitted + 1], output.lp[i, : emitted + 1] if output.lp is not None else None)
             # k drafts were proposed; the step hands _commit_tokens the emitted accepted
             # drafts plus the target's own token, so when a stop lands on a draft every
             # committed token is an accepted draft: count min(n, emitted), with n already
@@ -547,7 +548,7 @@ class Scheduler(SchedulerIOMixin):
             req._lb_active = False; req._lb_low = 0; sp.frequency_penalty = 0.0; sp.presence_penalty = 0.0
             logger.warning("loop breaker released: uid %s at %d tokens after %d, novelty %.2f", getattr(req, "uid", "?"), n_out, n_out - req._lb_since, nov)
 
-    def _commit_tokens(self, req: Req, tokens: torch.Tensor) -> Tuple[DetokenizeMsg, int]:
+    def _commit_tokens(self, req: Req, tokens: torch.Tensor, lp: torch.Tensor | None = None) -> Tuple[DetokenizeMsg, int]:
         """Append sampled tokens in order until one finishes the request; returns the reply and how many tokens were committed."""
         params = req.sampling_params
         committed: List[int] = []
@@ -578,6 +579,10 @@ class Scheduler(SchedulerIOMixin):
             matched_stop=matched_stop,
             stop_strs=params.stop_strs or None,
         )
+        if lp is not None and params.logprobs >= 0:
+            kk = (lp.shape[-1] - 1) // 2; use = min(params.logprobs, kk)
+            rows = lp[: len(committed)].tolist()
+            msg.logprobs = [[committed[j], r[0], [[int(r[1 + m]), r[1 + kk + m]] for m in range(use)]] for j, r in enumerate(rows)]
         return msg, len(committed)
 
     def _match_stop_str(self, req: Req) -> str | None:

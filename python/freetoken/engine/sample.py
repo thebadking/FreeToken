@@ -27,6 +27,8 @@ class BatchSamplingArgs:
     think_rows: dict[int, torch.Tensor] = field(default_factory=dict)
     # row -> req.pend_state [sum, max, count] of the model's own p(</think>) at that row's first position (FT_PEND_LOG diagnostics only)
     pend_rows: dict[int, torch.Tensor] = field(default_factory=dict)
+    # largest requested logprobs top-k in the batch; -1 when no row asks
+    lp_k: int = -1
 
 
 PEND_ON = bool(os.environ.get("FT_PEND_LOG"))
@@ -98,6 +100,27 @@ class Sampler:
         return req.think_state
 
     def prepare(self, batch: Batch) -> BatchSamplingArgs:
+        args = self._prepare0(batch)
+        ks = [r.sampling_params.logprobs for r in batch.reqs]
+        args.lp_k = min(max(ks), 20) if ks and max(ks) >= 0 else -1
+        return args
+
+    def lp_begin(self, logits: torch.Tensor, k: int):
+        """Log-softmax of the raw logits and its top-k, taken before any penalty or bias touches the rows."""
+        lsm = torch.log_softmax(logits.float(), dim=-1)
+        vals, ids = lsm.topk(k, dim=-1) if k > 0 else (lsm[:, :0], lsm[:, :0].to(torch.int64))
+        return lsm, vals, ids
+
+    def lp_end(self, st, tokens: torch.Tensor) -> torch.Tensor:
+        """[rows, 1 + 2k] pinned host rows: chosen logprob, top-k ids, top-k logprobs; ready once the step's copy event fires."""
+        lsm, vals, ids = st
+        chosen = lsm.gather(1, tokens.reshape(-1, 1).to(torch.int64))
+        packed = torch.cat([chosen, ids.float(), vals], dim=1)
+        host = torch.empty(packed.shape, dtype=torch.float32, pin_memory=True)
+        host.copy_(packed, non_blocking=True)
+        return host
+
+    def _prepare0(self, batch: Batch) -> BatchSamplingArgs:
         params = [r.sampling_params for r in batch.reqs]
         is_greedy = [p.is_greedy for p in params]
         penalties = []

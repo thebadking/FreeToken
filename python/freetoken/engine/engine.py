@@ -516,6 +516,7 @@ class ForwardOutput(NamedTuple):
     next_tokens_gpu: torch.Tensor
     next_tokens_cpu: torch.Tensor
     copy_done_event: torch.cuda.Event
+    lp: torch.Tensor | None = None   # [bs, 1+2k] host logprob rows, only when a request asked
 
 
 class Engine:
@@ -1526,14 +1527,16 @@ class Engine:
             req.complete_one()
 
         batch_logits = logits[: batch.size]
+        lp_state = self.sampler.lp_begin(batch_logits, args.lp_k) if args.lp_k >= 0 else None
         next_tokens_gpu = self.sampler.sample(batch_logits, args).to(torch.int32)
+        lp_host = self.sampler.lp_end(lp_state, next_tokens_gpu) if lp_state is not None else None
         next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
         copy_done_event = torch.cuda.Event()
         copy_done_event.record(self.stream)
         if spec_prefill:
             # after the D2H is queued: the drain waits for the copy only, while the draft's work overlaps it
             self.spec.on_prefill(batch, next_tokens_gpu)
-        return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event)
+        return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event, lp_host)
 
     @torch.inference_mode()
     def _warmup_prefill(self) -> None:

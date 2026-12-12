@@ -67,6 +67,8 @@ class ChatCompletionRequest(BaseModel):
 
     model: str
     messages: list[Message]
+    logprobs: bool | None = None
+    top_logprobs: int | None = None
     max_tokens: int | None = None
     max_completion_tokens: int | None = None
     temperature: float | None = None

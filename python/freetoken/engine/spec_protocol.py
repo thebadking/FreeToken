@@ -22,6 +22,7 @@ class SpecForwardOutput(NamedTuple):
     next_tokens_cpu: torch.Tensor
     copy_done_event: torch.cuda.Event
     emitted_cpu: torch.Tensor            # [bs] accepted drafts, 0..k
+    lp: torch.Tensor | None = None       # [bs, k+1, 1+2k'] host logprob rows when a request asked
 
 
 class SpecRuntime(Protocol):

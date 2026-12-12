@@ -209,6 +209,10 @@ async def handle_chat_completion(
         )
     except ValueError as exc:
         return create_error_response(str(exc))
+    if req.logprobs:
+        if req.stream:
+            return create_error_response("logprobs with stream=true is not supported yet; use a non-streaming request", param="logprobs")
+        _lp_params(spec.sampling_params, req.top_logprobs or 0)
 
     if req.stream:
         # Non-stream requests already surface render failures as a clean 400
@@ -248,6 +252,7 @@ async def handle_chat_completion(
                 "index": 0,
                 "message": message,
                 "finish_reason": result.finish_reason,
+                "logprobs": _chat_logprobs(result.logprobs) if result.logprobs else None,
             }
         ],
         "usage": _usage(
@@ -490,9 +495,11 @@ async def handle_completion(
         )
         text = ""
         finish_reason = "stop"
+        lps: list = []
         async for ack in state.wait_for_ack(uid):
             if getattr(ack, "error", None):
                 return _reply_error_response(ack.error, getattr(ack, "error_code", None))
+            lps.extend(getattr(ack, "logprobs", None) or [])
             prompt_tokens += ack.prompt_tokens_delta
             completion_tokens += ack.completion_tokens_delta
             cached_tokens += ack.cached_tokens
@@ -502,7 +509,7 @@ async def handle_completion(
                     first_timings = getattr(ack, "timings", None)
                 finish_reason = getattr(ack, "finish_reason", None) or "stop"
                 break
-        choices.append({"index": index, "text": text, "finish_reason": finish_reason, "logprobs": None})
+        choices.append({"index": index, "text": text, "finish_reason": finish_reason, "logprobs": _completion_logprobs(lps) if lps else None})
 
     response: dict[str, Any] = {
         "id": f"cmpl-{uuid.uuid4().hex}",
@@ -623,7 +630,31 @@ def create_error_response(
     )
 
 
-def _resolve_sampling(
+def _lp_params(sp, k):
+    sp.logprobs = -1 if k is None else min(max(int(k), 0), 20)
+    return sp
+
+
+def _resolve_sampling(req, *a, **kw):
+    return _lp_params(_resolve_sampling0(req, *a, **kw), req.logprobs)
+
+
+def _lp_bytes(t):
+    return list(t.encode("utf-8", "replace"))
+
+
+def _chat_logprobs(lps):
+    return {"content": [{"token": t, "logprob": lp, "bytes": _lp_bytes(t), "top_logprobs": [{"token": a, "logprob": al, "bytes": _lp_bytes(a)} for a, al in alts]} for t, lp, alts in lps]}
+
+
+def _completion_logprobs(lps, text_offset0=0):
+    off, offs = text_offset0, []
+    for t, _, _ in lps:
+        offs.append(off); off += len(t)
+    return {"tokens": [t for t, _, _ in lps], "token_logprobs": [lp for _, lp, _ in lps], "top_logprobs": [{a: al for a, al in alts} for _, _, alts in lps], "text_offset": offs}
+
+
+def _resolve_sampling0(
     req: ChatCompletionRequest | CompletionRequest,
     model_sampling: dict[str, Any],
     default_max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
@@ -749,8 +780,8 @@ def _response_format_unsupported(response_format: dict[str, Any] | None) -> bool
 def _completion_unsupported_reason(req: CompletionRequest) -> str | None:
     if _is_token_prompt(req.prompt):
         return "OpenAI token-id prompt inputs are not supported; pass text prompt strings instead"
-    if req.logprobs is not None:
-        return "logprobs is not supported"
+    if req.logprobs is not None and req.stream:
+        return "logprobs with stream=true is not supported yet; use a non-streaming request"
     if req.echo:
         return "echo is not supported"
     if req.suffix is not None:
