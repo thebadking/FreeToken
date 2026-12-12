@@ -516,7 +516,7 @@ class Scheduler(SchedulerIOMixin):
             if len(lines) >= 12:
                 last = lines[-12:]; share = sum(1 for l in last if len(l.split()) <= 9 and self._lb_intent.match(l)) / 12
                 if share >= 0.6:
-                    req._lb_stall = True; sp.spiral_max = max(sp.spiral_max, 12.0); sp.spiral_start = n_out if req.think_state is not None else 1
+                    req._lb_stall = True; sp.spiral_max = max(sp.spiral_max, 12.0); sp.spiral_start = -1_000_000   # negative start: the </think> bias is at full strength from the next token
                     logger.warning("loop breaker stall: uid %s at %d tokens, intent share %.2f -> </think> ramp", getattr(req, "uid", "?"), n_out, share)
         if nov < THR:
             sev = min(1.0, (THR - nov) / THR)
