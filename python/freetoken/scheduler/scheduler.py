@@ -130,6 +130,17 @@ class Scheduler(SchedulerIOMixin):
         self._pending_flush: Tuple[FlushCacheBackendMsg, float] | None = None
         self.tokenizer = load_tokenizer(config.model_path)
         self.eos_token_ids = load_eos_token_ids(config.model_path, self.tokenizer)
+        # Loop breaker: FT_LOOP_BREAK="window,threshold,min_tokens" (e.g. 384,0.6,600). When the last `window` reasoning tokens are >= threshold made of
+        # 8-grams already seen in this request's output, switch on the soft </think> bias for that request, so the model leaves its loop and acts.
+        self._lb = None
+        _lb_env = os.environ.get("FT_LOOP_BREAK")
+        if _lb_env:
+            try:
+                _v = _lb_env.split(","); self._lb = (int(_v[0]), float(_v[1]), int(_v[2]), float(_v[3]), float(_v[4]), int(_v[5]))
+                self._lb_end = self.tokenizer.convert_tokens_to_ids("</think>"); self._lb_start = self.tokenizer.convert_tokens_to_ids("<think>")
+                logger.warning("loop breaker on: window %s thr %s min %s fmax %s pmax %s esc %s", *self._lb)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("FT_LOOP_BREAK ignored: %s", e); self._lb = None
         self.toolcall_anchor_id = None
         if config.special_token_ckpt and (
             self.cache_manager.is_hybrid or self.cache_manager.is_swa
@@ -467,6 +478,44 @@ class Scheduler(SchedulerIOMixin):
             new_finished_reqs.add(req)
         return sum(counts)
 
+    def _loop_check(self, req: Req, committed: List[int]) -> None:
+        """Novelty-driven loop breaker. Every 32 output tokens inside <think>, measure the share of new 5-grams in the last `window` tokens.
+        Below `thr` the request gets a frequency/presence penalty that grows as novelty falls and is removed when it recovers; if novelty stays
+        collapsed for `esc` more tokens the soft </think> ramp is switched on as a last resort."""
+        closed = getattr(req, "_lb_closed", None)
+        if closed is None:
+            ids = req.input_ids[: req.prompt_len]
+            ls = int((ids == self._lb_start).nonzero().max()) if bool((ids == self._lb_start).any()) else -1
+            le = int((ids == self._lb_end).nonzero().max()) if bool((ids == self._lb_end).any()) else -1
+            closed = ls <= le; req._lb_closed = closed; req._lb_next = 0; req._lb_active = False; req._lb_low = 0
+        if closed: return
+        if self._lb_end in committed: req._lb_closed = True; return
+        W, THR, MINT, FMAX, PMAX, ESC = self._lb
+        n_out = req.input_ids.numel() - req.prompt_len
+        if n_out < MINT or n_out < req._lb_next: return
+        req._lb_next = n_out + 32
+        ids = req.input_ids[max(req.prompt_len, req.input_ids.numel() - 8000):].tolist()
+        if len(ids) < W + 16: return
+        seen = set(tuple(ids[i:i + 5]) for i in range(0, len(ids) - W - 4)); new = 0
+        for i in range(len(ids) - W, len(ids) - 4):
+            g = tuple(ids[i:i + 5])
+            if g not in seen: new += 1
+            seen.add(g)
+        nov = new / max(1, W - 4); sp = req.sampling_params
+        if nov < THR:
+            sev = min(1.0, (THR - nov) / THR)
+            if not req._lb_active:
+                req._lb_active = True; req._lb_since = n_out; req.output_token_counts = None
+                logger.warning("loop breaker on: uid %s at %d output tokens, novelty %.2f", getattr(req, "uid", "?"), n_out, nov)
+            sp.frequency_penalty = FMAX * sev; sp.presence_penalty = PMAX * sev
+            req._lb_low += 32
+            if req._lb_low >= ESC and not getattr(req, "_lb_ramp", False):
+                req._lb_ramp = True; sp.spiral_max = max(sp.spiral_max, 12.0); sp.spiral_start = n_out if req.think_state is not None else 1
+                logger.warning("loop breaker escalates to </think> ramp: uid %s at %d tokens", getattr(req, "uid", "?"), n_out)
+        elif req._lb_active and nov >= THR * 1.3:
+            req._lb_active = False; req._lb_low = 0; sp.frequency_penalty = 0.0; sp.presence_penalty = 0.0
+            logger.warning("loop breaker released: uid %s at %d tokens after %d, novelty %.2f", getattr(req, "uid", "?"), n_out, n_out - req._lb_since, nov)
+
     def _commit_tokens(self, req: Req, tokens: torch.Tensor) -> Tuple[DetokenizeMsg, int]:
         """Append sampled tokens in order until one finishes the request; returns the reply and how many tokens were committed."""
         params = req.sampling_params
@@ -476,6 +525,7 @@ class Scheduler(SchedulerIOMixin):
             req.append_host(tokens[j : j + 1])
             token = int(tokens[j].item())
             committed.append(token)
+            if self._lb is not None and j == tokens.numel() - 1: self._loop_check(req, committed)
             # EOS / stop-string -> "stop", output budget exhausted -> "length";
             # EOS and stop strings win over length.
             # Overlap can advance device_len one token ahead of this host reply.
