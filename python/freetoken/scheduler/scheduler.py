@@ -134,6 +134,9 @@ class Scheduler(SchedulerIOMixin):
         # Loop breaker: FT_LOOP_BREAK="window,threshold,min_tokens" (e.g. 384,0.6,600). When the last `window` reasoning tokens are >= threshold made of
         # 8-grams already seen in this request's output, switch on the soft </think> bias for that request, so the model leaves its loop and acts.
         self._lb = None
+        self._pend_path = os.environ.get("FT_PEND_LOG"); self._pend_f = None
+        if self._pend_path:
+            self._pend_end = self.tokenizer.convert_tokens_to_ids("</think>"); logger.warning("p(</think>) trace on: %s", self._pend_path)
         # Stall detector: the last 12 reasoning lines are >= 60% bare announcements of an action ("Let me do it", "OK", "Running"). The model has already
         # decided; close the thought at once so the next tokens are the tool call. Needs FT_LOOP_BREAK on.
         self._lb_intent = re.compile(r"^(ok|okay|here( goes)?|running|executing|doing it|go|now|right|alright|sure|yes|let me (do|run|execute|try|go|start|proceed|grep|read|check|find|look|open|view|fetch|call)\b.*|i'll (do|run|execute|try|go|start|proceed|grep|read|check|find|look|open)\b.*|let's (do|go|run|try)\b.*)[.!:]?$")
@@ -482,6 +485,18 @@ class Scheduler(SchedulerIOMixin):
             new_finished_reqs.add(req)
         return sum(counts)
 
+    def _pend_log(self, req: Req, committed: List[int]) -> None:
+        if self._pend_end in committed: req._pend_closed = True
+        n_out = req.input_ids.numel() - req.prompt_len
+        if n_out < getattr(req, "_pend_next", 64): return
+        req._pend_next = n_out + 64
+        st = getattr(req, "pend_state", None)
+        if st is None: return
+        s_, mx, c = st.tolist(); st.zero_()
+        if self._pend_f is None: self._pend_f = open(self._pend_path, "a", buffering=1)
+        import json as _j, time as _t
+        self._pend_f.write(_j.dumps({"t": round(_t.time(), 1), "uid": getattr(req, "uid", None), "n": n_out, "mean": round(s_ / max(c, 1), 6), "max": round(mx, 6), "c": int(c), "closed": bool(getattr(req, "_pend_closed", False)), "tail": self.tokenizer.decode(req.input_ids[-160:].tolist())}) + "\n")
+
     def _loop_check(self, req: Req, committed: List[int]) -> None:
         """Novelty-driven loop breaker. Every 32 output tokens inside <think>, measure the share of new 5-grams in the last `window` tokens.
         Below `thr` the request gets a frequency/presence penalty that grows as novelty falls and is removed when it recovers; if novelty stays
@@ -542,6 +557,7 @@ class Scheduler(SchedulerIOMixin):
             token = int(tokens[j].item())
             committed.append(token)
             if self._lb is not None and j == tokens.numel() - 1: self._loop_check(req, committed)
+            if self._pend_path and j == tokens.numel() - 1: self._pend_log(req, committed)
             # EOS / stop-string -> "stop", output budget exhausted -> "length";
             # EOS and stop strings win over length.
             # Overlap can advance device_len one token ahead of this host reply.

@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, List
 
+import os
 import torch
 from freetoken.utils import is_sm90_supported, nvtx_annotate
 
@@ -24,6 +25,11 @@ class BatchSamplingArgs:
     spirals: list[tuple[int, torch.Tensor, int, float]] = field(default_factory=list)
     # every row whose reasoning is tracked, so each counter advances once per committed token
     think_rows: dict[int, torch.Tensor] = field(default_factory=dict)
+    # row -> req.pend_state [sum, max, count] of the model's own p(</think>) at that row's first position (FT_PEND_LOG diagnostics only)
+    pend_rows: dict[int, torch.Tensor] = field(default_factory=dict)
+
+
+PEND_ON = bool(os.environ.get("FT_PEND_LOG"))
 
 
 def make_device_tensor(data: List, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
@@ -98,8 +104,12 @@ class Sampler:
         budgets = []
         spirals = []
         think_rows = {}
+        pend_rows = {}
         for row, req in enumerate(batch.reqs):
             p = req.sampling_params
+            if PEND_ON and self.think_ids is not None and req.can_decode:
+                if getattr(req, "pend_state", None) is None: req.pend_state = torch.zeros(3, dtype=torch.float32, device=self.device)
+                pend_rows[row] = req.pend_state
             if self.think_ids is not None and req.can_decode:
                 if p.thinking_budget is not None and p.thinking_budget >= 0:
                     budgets.append((row, self._think_state(req), p.thinking_budget))
@@ -117,7 +127,7 @@ class Sampler:
                 (row, req.output_token_counts, p.presence_penalty, p.frequency_penalty)
             )
         if all(is_greedy):
-            return BatchSamplingArgs(temperatures=None, penalties=penalties, budgets=budgets, spirals=spirals, think_rows=think_rows)
+            return BatchSamplingArgs(temperatures=None, penalties=penalties, budgets=budgets, spirals=spirals, think_rows=think_rows, pend_rows=pend_rows)
 
         MIN_P = MIN_T = 1e-6
         # Greedy outputs are selected explicitly in sample(); use neutral sampling
@@ -143,12 +153,13 @@ class Sampler:
             make_device_tensor(is_greedy, torch.bool, self.device) if any(is_greedy) else None
         )
         return BatchSamplingArgs(
-            temperatures, top_k=top_k, top_p=top_p, min_p=min_p, greedy_mask=greedy_mask, penalties=penalties, budgets=budgets, spirals=spirals, think_rows=think_rows
+            temperatures, top_k=top_k, top_p=top_p, min_p=min_p, greedy_mask=greedy_mask, penalties=penalties, budgets=budgets, spirals=spirals, think_rows=think_rows, pend_rows=pend_rows
         )
 
     @nvtx_annotate("Sampler")
     def sample(self, logits: torch.Tensor, args: BatchSamplingArgs) -> torch.Tensor:
         with torch.cuda.nvtx.range("Sampler"):
+            if args.pend_rows: self._pend_accum(logits, args.pend_rows, 1)
             if args.penalties or args.budgets or args.spirals:
                 logits = logits.float().clone()
             for row, counts, presence, frequency in args.penalties:
@@ -181,6 +192,7 @@ class Sampler:
         """
         bs, k = drafts.shape
         width = k + 1
+        if args.pend_rows: self._pend_accum(logits, args.pend_rows, width)
         if args.penalties:
             logits = self._penalize_rows(logits, args, drafts)
         if args.budgets or args.spirals:
@@ -222,6 +234,13 @@ class Sampler:
             hot = torch.where(greedy, 1.0, probs.gather(1, top))
             probs.masked_fill_(greedy, 0.0).scatter_(1, top, hot)
         return probs
+
+    def _pend_accum(self, logits: torch.Tensor, rows: dict, width: int) -> None:
+        """Diagnostics: the model's own probability of closing its thought, read before any bias or penalty touches the logits."""
+        end = self.think_ids[1]
+        for row, t in rows.items():
+            l = logits[row * width].float(); pe = torch.exp(l[end] - torch.logsumexp(l, -1))
+            t[0] += pe; t[1] = torch.maximum(t[1], pe); t[2] += 1
 
     def advance_think(self, state: torch.Tensor, tokens: torch.Tensor) -> None:
         """Count ``tokens`` just committed to a request's reasoning and note a closing </think>."""
