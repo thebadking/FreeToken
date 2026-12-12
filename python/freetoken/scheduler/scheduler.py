@@ -489,7 +489,11 @@ class Scheduler(SchedulerIOMixin):
             le = int((ids == self._lb_end).nonzero().max()) if bool((ids == self._lb_end).any()) else -1
             closed = ls <= le; req._lb_closed = closed; req._lb_next = 0; req._lb_active = False; req._lb_low = 0
         if closed: return
-        if self._lb_end in committed: req._lb_closed = True; return
+        if self._lb_end in committed:
+            req._lb_closed = True
+            if req._lb_active:   # thinking is over: the answer / tool call must be sampled without the loop penalty
+                req._lb_active = False; req.sampling_params.frequency_penalty = 0.0; req.sampling_params.presence_penalty = 0.0
+            return
         W, THR, MINT, FMAX, PMAX, ESC = self._lb
         n_out = req.input_ids.numel() - req.prompt_len
         if n_out < MINT or n_out < req._lb_next: return
