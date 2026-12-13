@@ -493,10 +493,15 @@ class Scheduler(SchedulerIOMixin):
         req._pend_next = n_out + 64
         st = getattr(req, "pend_state", None)
         if st is None: return
-        s_, mx, c = st.tolist(); st.zero_()
+        s_, mx, c, se, st1 = st.tolist(); st.zero_()
+        ids = req.input_ids[req.prompt_len:][-4256:].tolist(); rep = 0.0
+        if len(ids) >= 512:
+            seen = {tuple(ids[i:i + 4]) for i in range(len(ids) - 256 - 3)}
+            g = [tuple(ids[i:i + 4]) for i in range(len(ids) - 256, len(ids) - 3)]
+            rep = sum(x in seen for x in g) / max(len(g), 1)
         if self._pend_f is None: self._pend_f = open(self._pend_path, "a", buffering=1)
         import json as _j, time as _t
-        self._pend_f.write(_j.dumps({"t": round(_t.time(), 1), "uid": getattr(req, "uid", None), "n": n_out, "mean": round(s_ / max(c, 1), 6), "max": round(mx, 6), "c": int(c), "closed": bool(getattr(req, "_pend_closed", False)), "tail": self.tokenizer.decode(req.input_ids[-160:].tolist())}) + "\n")
+        self._pend_f.write(_j.dumps({"t": round(_t.time(), 1), "uid": getattr(req, "uid", None), "n": n_out, "mean": round(s_ / max(c, 1), 6), "max": round(mx, 6), "ent": round(se / max(c, 1), 4), "top1": round(st1 / max(c, 1), 4), "rep": round(rep, 3), "c": int(c), "closed": bool(getattr(req, "_pend_closed", False)), "tail": self.tokenizer.decode(req.input_ids[-160:].tolist())}) + "\n")
 
     def _loop_check(self, req: Req, committed: List[int]) -> None:
         """Novelty-driven loop breaker. Every 32 output tokens inside <think>, measure the share of new 5-grams in the last `window` tokens.

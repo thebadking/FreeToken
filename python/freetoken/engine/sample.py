@@ -131,7 +131,7 @@ class Sampler:
         for row, req in enumerate(batch.reqs):
             p = req.sampling_params
             if PEND_ON and self.think_ids is not None and req.can_decode:
-                if getattr(req, "pend_state", None) is None: req.pend_state = torch.zeros(3, dtype=torch.float32, device=self.device)
+                if getattr(req, "pend_state", None) is None: req.pend_state = torch.zeros(5, dtype=torch.float32, device=self.device)
                 pend_rows[row] = req.pend_state
             if self.think_ids is not None and req.can_decode:
                 if p.thinking_budget is not None and p.thinking_budget >= 0:
@@ -262,8 +262,9 @@ class Sampler:
         """Diagnostics: the model's own probability of closing its thought, read before any bias or penalty touches the logits."""
         end = self.think_ids[1]
         for row, t in rows.items():
-            l = logits[row * width].float(); pe = torch.exp(l[end] - torch.logsumexp(l, -1))
-            t[0] += pe; t[1] = torch.maximum(t[1], pe); t[2] += 1
+            l = logits[row * width].float(); lse = torch.logsumexp(l, -1); pe = torch.exp(l[end] - lse)
+            p = torch.exp(l - lse); ent = lse - (p * l).sum()
+            t[0] += pe; t[1] = torch.maximum(t[1], pe); t[2] += 1; t[3] += ent; t[4] += p.max()
 
     def advance_think(self, state: torch.Tensor, tokens: torch.Tensor) -> None:
         """Count ``tokens`` just committed to a request's reasoning and note a closing </think>."""
