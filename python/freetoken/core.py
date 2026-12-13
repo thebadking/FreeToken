@@ -38,6 +38,7 @@ class SamplingParams:
     timings_per_token: bool = False
     # Per-token logprobs: -1 off; k >= 0 returns the sampled token's logprob and the top-k alternatives (raw model distribution, before penalties and biases).
     logprobs: int = -1
+    tag: str = ""  # caller-supplied request tag (OpenAI user field), echoed on scheduler log lines
 
     @property
     def is_greedy(self) -> bool:

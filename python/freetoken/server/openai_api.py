@@ -209,6 +209,7 @@ async def handle_chat_completion(
         )
     except ValueError as exc:
         return create_error_response(str(exc))
+    spec.sampling_params.tag = str(getattr(req, "user", None) or "")[:120]
     if req.logprobs:
         if req.stream:
             return create_error_response("logprobs with stream=true is not supported yet; use a non-streaming request", param="logprobs")
@@ -636,7 +637,9 @@ def _lp_params(sp, k):
 
 
 def _resolve_sampling(req, *a, **kw):
-    return _lp_params(_resolve_sampling0(req, *a, **kw), req.logprobs)
+    sp = _lp_params(_resolve_sampling0(req, *a, **kw), req.logprobs)
+    sp.tag = str(getattr(req, "user", None) or "")[:120]
+    return sp
 
 
 def _lp_bytes(t):

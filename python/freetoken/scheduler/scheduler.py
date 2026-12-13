@@ -48,6 +48,12 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+def _ptag(req):
+    # uid plus the caller-supplied request tag (OpenAI user field), so log lines name their benchmark problem exactly
+    tg = getattr(getattr(req, "sampling_params", None), "tag", "")
+    return "%s tag=%s" % (getattr(req, "uid", "?"), tg) if tg else str(getattr(req, "uid", "?"))
+
+
 Indice2D: TypeAlias = Tuple[torch.Tensor, torch.Tensor]
 
 
@@ -513,7 +519,7 @@ class Scheduler(SchedulerIOMixin):
             h.append(sc[0] >= math.log(thr / (1 - thr))); del h[:-n]
             if sum(h) >= k:
                 req._pr_fired = True; sp = req.sampling_params; sp.spiral_max = max(sp.spiral_max, 12.0); sp.spiral_start = -1_000_000
-                logger.warning("probe gate: uid %s at %d tokens, %d of last %d breaks >= %.2f -> </think>", getattr(req, "uid", "?"), req.input_ids.numel() - req.prompt_len, sum(h), len(h), thr)
+                logger.warning("probe gate: uid %s at %d tokens, %d of last %d breaks >= %.2f -> </think>", _ptag(req), req.input_ids.numel() - req.prompt_len, sum(h), len(h), thr)
 
     def _pend_log(self, req: Req, committed: List[int]) -> None:
         if self._pend_end in committed: req._pend_closed = True
@@ -567,20 +573,20 @@ class Scheduler(SchedulerIOMixin):
                 last = lines[-12:]; share = sum(1 for l in last if len(l.split()) <= 9 and self._lb_intent.match(l)) / 12
                 if share >= 0.6:
                     req._lb_stall = True; sp.spiral_max = max(sp.spiral_max, 12.0); sp.spiral_start = -1_000_000   # negative start: the </think> bias is at full strength from the next token
-                    logger.warning("loop breaker stall: uid %s at %d tokens, intent share %.2f -> </think> ramp", getattr(req, "uid", "?"), n_out, share)
+                    logger.warning("loop breaker stall: uid %s at %d tokens, intent share %.2f -> </think> ramp", _ptag(req), n_out, share)
         if nov < THR:
             sev = min(1.0, (THR - nov) / THR)
             if not req._lb_active:
                 req._lb_active = True; req._lb_since = n_out; req.output_token_counts = None
-                logger.warning("loop breaker on: uid %s at %d output tokens, novelty %.2f", getattr(req, "uid", "?"), n_out, nov)
+                logger.warning("loop breaker on: uid %s at %d output tokens, novelty %.2f", _ptag(req), n_out, nov)
             sp.frequency_penalty = FMAX * sev; sp.presence_penalty = PMAX * sev
             req._lb_low += 32
             if req._lb_low >= ESC and not getattr(req, "_lb_ramp", False):
                 req._lb_ramp = True; sp.spiral_max = max(sp.spiral_max, 12.0); sp.spiral_start = n_out if req.think_state is not None else 1
-                logger.warning("loop breaker escalates to </think> ramp: uid %s at %d tokens", getattr(req, "uid", "?"), n_out)
+                logger.warning("loop breaker escalates to </think> ramp: uid %s at %d tokens", _ptag(req), n_out)
         elif req._lb_active and nov >= THR * 1.3:
             req._lb_active = False; req._lb_low = 0; sp.frequency_penalty = 0.0; sp.presence_penalty = 0.0
-            logger.warning("loop breaker released: uid %s at %d tokens after %d, novelty %.2f", getattr(req, "uid", "?"), n_out, n_out - req._lb_since, nov)
+            logger.warning("loop breaker released: uid %s at %d tokens after %d, novelty %.2f", _ptag(req), n_out, n_out - req._lb_since, nov)
 
     def _commit_tokens(self, req: Req, tokens: torch.Tensor, lp: torch.Tensor | None = None, pr: torch.Tensor | None = None, ph: torch.Tensor | None = None) -> Tuple[DetokenizeMsg, int]:
         """Append sampled tokens in order until one finishes the request; returns the reply and how many tokens were committed."""
