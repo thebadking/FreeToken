@@ -32,6 +32,7 @@ class BatchSamplingArgs:
 
 
 PEND_ON = bool(os.environ.get("FT_PEND_LOG"))
+PEN_CAP = int(os.environ.get("FT_PEN_CAP", "0") or 0)  # >0: a token counts at most this many times toward the frequency penalty
 
 
 def make_device_tensor(data: List, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
@@ -192,7 +193,7 @@ class Sampler:
             if args.penalties or args.budgets or args.spirals:
                 logits = logits.float().clone()
             for row, counts, presence, frequency in args.penalties:
-                logits[row] -= frequency * counts + presence * (counts > 0)
+                logits[row] -= frequency * (counts.clamp(max=PEN_CAP) if PEN_CAP else counts) + presence * (counts > 0)
             if args.budgets or args.spirals:
                 self._force_think_end(logits, args, None)
             if args.temperatures is None:  # greedy sampling
@@ -318,7 +319,7 @@ class Sampler:
         earlier = torch.ones(k, k, dtype=torch.bool, device=logits.device).tril(-1)
         for req_row, counts, presence, frequency in args.penalties:
             block = logits[req_row * width : (req_row + 1) * width]
-            block -= frequency * counts + presence * (counts > 0)
+            block -= frequency * (counts.clamp(max=PEN_CAP) if PEN_CAP else counts) + presence * (counts > 0)
             if k == 0:
                 continue
             d = drafts[req_row].long()

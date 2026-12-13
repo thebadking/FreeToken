@@ -161,6 +161,11 @@ class Scheduler(SchedulerIOMixin):
         self._probe_path = os.environ.get("FT_PROBE_LOG"); self._probe_f = None
         # FT_PROBE_ACT="thr,k,n": when the probe's stall head reads >= thr on k of the last n paragraph breaks while thinking, close the thought at once (full-strength </think> bias)
         self._probe_act = None
+        # FT_STALL_PEN="thr,k,n,freq,pres": while the probe filler head is >= thr on k of the last n paragraph breaks, apply a frequency/presence penalty (counts restart at the fire); released when the evidence drops
+        self._stall_pen = None
+        _sp_env = os.environ.get("FT_STALL_PEN")
+        if _sp_env:
+            _a = _sp_env.split(","); self._stall_pen = (float(_a[0]), int(_a[1]), int(_a[2]), float(_a[3]), float(_a[4])); logger.warning("stall penalty on: thr %s, %s of last %s, freq %s pres %s", *_a)
         _pa = os.environ.get("FT_PROBE_ACT")
         if _pa:
             _t, _k, _n = _pa.split(","); self._probe_act = (float(_t), int(_k), int(_n)); logger.warning("probe gate on: thr %s, %s of last %s", _t, _k, _n)
@@ -173,6 +178,7 @@ class Scheduler(SchedulerIOMixin):
         # Stall detector: the last 12 reasoning lines are >= 60% bare announcements of an action ("Let me do it", "OK", "Running"). The model has already
         # decided; close the thought at once so the next tokens are the tool call. Needs FT_LOOP_BREAK on.
         self._lb_intent = re.compile(r"^(ok|okay|here( goes)?|running|executing|doing it|go|now|right|alright|sure|yes|let me (do|run|execute|try|go|start|proceed|grep|read|check|find|look|open|view|fetch|call)\b.*|i'll (do|run|execute|try|go|start|proceed|grep|read|check|find|look|open)\b.*|let's (do|go|run|try)\b.*)[.!:]?$")
+        self._lb_end = self.tokenizer.convert_tokens_to_ids("</think>"); self._lb_start = self.tokenizer.convert_tokens_to_ids("<think>")
         _lb_env = os.environ.get("FT_LOOP_BREAK")
         if _lb_env:
             try:
@@ -537,6 +543,19 @@ class Scheduler(SchedulerIOMixin):
                 req._pr_fired = True; sp = req.sampling_params; sp.spiral_max = max(sp.spiral_max, 12.0); sp.spiral_start = -1_000_000
                 logger.warning("probe gate: uid %s at %d tokens, %d of last %d breaks >= %.2f -> </think>", _ptag(req), req.input_ids.numel() - req.prompt_len, sum(h), len(h), thr)
 
+        if self._stall_pen is not None and not getattr(req, "_lb_closed", True):
+            thr, k, n, fq, ps = self._stall_pen
+            hs = getattr(req, "_sp_hits", None)
+            if hs is None: hs = req._sp_hits = []
+            hs.append(sc[1] >= math.log(thr / (1 - thr))); del hs[:-n]
+            on = sum(hs) >= k; spp = req.sampling_params
+            if on and not getattr(req, "_sp_on", False):
+                req._sp_on = True; spp.frequency_penalty = fq; spp.presence_penalty = ps; req.output_token_counts = None
+                logger.warning("stall penalty on: uid %s at %d tokens, %d of last %d breaks", _ptag(req), req.input_ids.numel() - req.prompt_len, sum(hs), len(hs))
+            elif not on and getattr(req, "_sp_on", False):
+                req._sp_on = False; spp.frequency_penalty = 0.0; spp.presence_penalty = 0.0
+                logger.warning("stall penalty off: uid %s at %d tokens", _ptag(req), req.input_ids.numel() - req.prompt_len)
+
     def _pend_log(self, req: Req, committed: List[int]) -> None:
         if self._pend_end in committed: req._pend_closed = True
         n_out = req.input_ids.numel() - req.prompt_len
@@ -567,9 +586,10 @@ class Scheduler(SchedulerIOMixin):
         if closed: return
         if self._lb_end in committed:
             req._lb_closed = True
-            if req._lb_active:   # thinking is over: the answer / tool call must be sampled without the loop penalty
-                req._lb_active = False; req.sampling_params.frequency_penalty = 0.0; req.sampling_params.presence_penalty = 0.0
+            if req._lb_active or getattr(req, "_sp_on", False):   # thinking is over: the answer / tool call must be sampled without the loop penalty
+                req._lb_active = False; req._sp_on = False; req.sampling_params.frequency_penalty = 0.0; req.sampling_params.presence_penalty = 0.0
             return
+        if self._lb is None: return   # closed-state tracking only (probe gate / stall penalty without the loop breaker)
         W, THR, MINT, FMAX, PMAX, ESC = self._lb
         n_out = req.input_ids.numel() - req.prompt_len
         if n_out < MINT or n_out < req._lb_next: return
@@ -616,7 +636,7 @@ class Scheduler(SchedulerIOMixin):
             if pr is not None and self._probe_path and j < pr.shape[0] and (token in self._pr_pure or prev_tok in self._pr_merged):
                 self._probe_log(req, pr[j].tolist(), token in self._pr_pure, ph[j] if ph is not None else None)
             committed.append(token)
-            if self._lb is not None and j == tokens.numel() - 1: self._loop_check(req, committed)
+            if (self._lb is not None or self._stall_pen is not None or self._probe_act is not None) and j == tokens.numel() - 1: self._loop_check(req, committed)
             if self._pend_path and j == tokens.numel() - 1: self._pend_log(req, committed)
             # EOS / stop-string -> "stop", output budget exhausted -> "length";
             # EOS and stop strings win over length.
