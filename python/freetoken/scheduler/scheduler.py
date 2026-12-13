@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import re
 import time
@@ -136,6 +137,11 @@ class Scheduler(SchedulerIOMixin):
         self._lb = None
         self._pend_path = os.environ.get("FT_PEND_LOG"); self._pend_f = None
         self._probe_path = os.environ.get("FT_PROBE_LOG"); self._probe_f = None
+        # FT_PROBE_ACT="thr,k,n": when the probe's stall head reads >= thr on k of the last n paragraph breaks while thinking, close the thought at once (full-strength </think> bias)
+        self._probe_act = None
+        _pa = os.environ.get("FT_PROBE_ACT")
+        if _pa:
+            _t, _k, _n = _pa.split(","); self._probe_act = (float(_t), int(_k), int(_n)); logger.warning("probe gate on: thr %s, %s of last %s", _t, _k, _n)
         if self._probe_path:
             vocab = self.tokenizer.get_vocab(); self._pr_pure = {i for t, i in vocab.items() if len(t) >= 2 and set(t) == {"\u010a"}}
             self._pr_merged = {i for t, i in vocab.items() if "\u010a\u010a" in t and i not in self._pr_pure}
@@ -500,6 +506,14 @@ class Scheduler(SchedulerIOMixin):
         if self._probe_f is None: self._probe_f = open(self._probe_path, "a", buffering=1)
         import json as _j, time as _t
         self._probe_f.write(_j.dumps({"t": round(_t.time(), 2), "uid": getattr(req, "uid", None), "n": req.input_ids.numel() - req.prompt_len, "run": round(sc[0], 4), "fil": round(sc[1], 4), "pure": pure}) + "\n")
+        if self._probe_act is not None and not getattr(req, "_pr_fired", False) and not getattr(req, "_lb_closed", True):
+            thr, k, n = self._probe_act
+            h = getattr(req, "_pr_hits", None)
+            if h is None: h = req._pr_hits = []
+            h.append(sc[0] >= math.log(thr / (1 - thr))); del h[:-n]
+            if sum(h) >= k:
+                req._pr_fired = True; sp = req.sampling_params; sp.spiral_max = max(sp.spiral_max, 12.0); sp.spiral_start = -1_000_000
+                logger.warning("probe gate: uid %s at %d tokens, %d of last %d breaks >= %.2f -> </think>", getattr(req, "uid", "?"), req.input_ids.numel() - req.prompt_len, sum(h), len(h), thr)
 
     def _pend_log(self, req: Req, committed: List[int]) -> None:
         if self._pend_end in committed: req._pend_closed = True
