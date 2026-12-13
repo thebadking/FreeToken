@@ -187,6 +187,8 @@ def parse_gguf_config(shim: GgufConfigShim) -> ModelConfig:
         # the first head's size is the first prime at or above the base, so the dummy-weight path derives every head size from it
         ngram_vocab_size_base=int(kv("ple.head_vocab_sizes")[0]),
         eos_token_id=int(kv("ple.eos_token_id")),
+        # FreeToken vocab prune: pruned id -> original id, so the hashed PLE n-gram table keeps seeing the ids it was built from
+        pruned_orig_ids=md.get("freetoken.pruned_orig_ids"),
     )
     # with an mmproj, the id the image processor places; ple.image_token_id names the same token for text-only files
     image_token_id = getattr(shim, "image_token_id", None)

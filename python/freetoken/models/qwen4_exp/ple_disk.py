@@ -156,6 +156,10 @@ class DiskRowTable:
         self.scale = source.scale
         self.eos_token_id = int(hash_constants["eos_token_id"])
         self.image_token_id = hash_constants.get("image_token_id")
+        # vocab-pruned model: pruned id -> original id; the hash was built from original ids. Eos and image ids in a run are already original (>= pruned vocab size)
+        _o = hash_constants.get("orig_ids")
+        self._orig = None if _o is None else torch.tensor(list(_o), dtype=torch.int64)
+        if self._orig is not None: logger.info_rank0(f"PLE disk backend: pruned vocab, mapping {self._orig.numel()} ids back to original ids before hashing")
         sizes = [int(x) for x in hash_constants["per_head_vocab_sizes"]]
         offsets = [int(x) for x in hash_constants["per_head_offsets"]]
         need = max(o + s for o, s in zip(offsets, sizes))
@@ -260,6 +264,9 @@ class DiskRowTable:
 
     def fill(self, runs: Sequence[torch.Tensor], *, graph: bool) -> None:
         """Stage per-request token runs (two context ids, then the new tokens) in batch order."""
+        if self._orig is not None:
+            n = self._orig.numel()
+            runs = [torch.where(r < n, self._orig[r.clamp(max=n - 1)], r) for r in runs]
         if graph:
             self._graph_consumed.synchronize()
             pinned = self._graph_pinned

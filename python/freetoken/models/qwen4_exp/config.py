@@ -43,6 +43,8 @@ class Qwen4ExpArgs:
     index_budget: int
     index_ratio: int
     image_token_id: int | None = None
+    # vocab-pruned model: pruned id -> original id (PLE hashes original ids)
+    orig_ids: Tuple[int, ...] | None = None
     # GGUF stores ssm_out with its value-head columns in llama.cpp's tiled order
     gdn_out_heads_tiled: bool = False
 
@@ -248,6 +250,7 @@ def parse_config(hf_config: Any) -> ModelConfig:
         index_budget=int(text.indexer_budget),
         index_ratio=int(text.indexer_compress_ratio),
         image_token_id=getattr(hf_config, "image_token_id", None),
+        orig_ids=None if getattr(text, "pruned_orig_ids", None) is None else tuple(int(i) for i in text.pruned_orig_ids),
     )
 
     return ModelConfig(

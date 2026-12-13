@@ -311,6 +311,17 @@ def _ngram_context_pool() -> torch.Tensor:
     return pool.slot_state(PLE_NGRAM_STATE)
 
 
+_ORIG_IDS_DEV: dict = {}
+
+
+def _orig_ids_dev(args: Qwen4ExpArgs, device: torch.device) -> torch.Tensor:
+    key = (id(args), str(device))
+    t = _ORIG_IDS_DEV.get(key)
+    if t is None:
+        t = _ORIG_IDS_DEV[key] = torch.tensor(args.orig_ids, dtype=torch.int64, device=device)
+    return t
+
+
 def build_ple_metadata(
     batch: Batch,
     args: Qwen4ExpArgs,
@@ -339,6 +350,8 @@ def build_ple_metadata(
     input_ids = batch.input_ids
     if args.image_token_id is not None:
         input_ids = restore_placeholder(input_ids, args.image_token_id)
+    if args.orig_ids is not None:
+        input_ids = _orig_ids_dev(args, device)[input_ids.long()].to(input_ids.dtype)
 
     if batch.is_decode and fla is not None:
         slots = fla.cache_indices.long()
