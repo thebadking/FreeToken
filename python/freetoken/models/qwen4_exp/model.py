@@ -118,6 +118,7 @@ class Qwen4ExpModel(BaseOP):
             _z = _np.load(_pp); _dev = torch.device("cuda", torch.cuda.current_device())
             self._probe_layer = int(_z["layer"]); self._probe_w = torch.tensor(_z["w"], dtype=torch.float32, device=_dev)
             self._probe_b = torch.tensor(_z["b"], dtype=torch.float32, device=_dev); self._probe_buf = torch.zeros(512, 2, dtype=torch.float32, device=_dev)
+            self._probe_h = torch.zeros(512, self.hc_count * config.hidden_size, dtype=torch.bfloat16, device=_dev) if os.environ.get("FT_PROBE_DUMP") else None
 
     @property
     def ple_layers(self) -> List[PLELayer]:
@@ -145,6 +146,8 @@ class Qwen4ExpModel(BaseOP):
             hidden = layer.forward(hidden, batch)
             if i == self._probe_layer and not batch.is_prefill and hidden.shape[0] <= 512:
                 self._probe_buf[: hidden.shape[0]] = hidden.float() @ self._probe_w + self._probe_b
+                if self._probe_h is not None:
+                    self._probe_h[: hidden.shape[0]] = hidden.to(torch.bfloat16)
             if i in wanted:
                 features.layer_output(i, hidden, num_streams=self.hc_count)
         if meta is not None and meta.is_verify:

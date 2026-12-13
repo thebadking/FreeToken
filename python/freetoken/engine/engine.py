@@ -518,6 +518,7 @@ class ForwardOutput(NamedTuple):
     copy_done_event: torch.cuda.Event
     lp: torch.Tensor | None = None   # [bs, 1+2k] host logprob rows, only when a request asked
     pr: torch.Tensor | None = None   # [bs, 2] host probe scores of the rows' residual streams, when FT_PROBE is set
+    ph: torch.Tensor | None = None   # [bs, streams*hidden] host residual rows, only with FT_PROBE_DUMP
 
 
 class Engine:
@@ -1513,6 +1514,14 @@ class Engine:
         host.copy_(buf[:rows], non_blocking=True)
         return host
 
+    def probe_h_host(self, rows: int):
+        buf = getattr(getattr(self.model, "model", None), "_probe_h", None)
+        if buf is None or rows > buf.shape[0]:
+            return None
+        host = torch.empty((rows, buf.shape[1]), dtype=torch.bfloat16, pin_memory=True)
+        host.copy_(buf[:rows], non_blocking=True)
+        return host
+
     def forward_logits(self, batch: Batch) -> torch.Tensor:
         """The batch's logits from its captured graph, or eagerly when none fits."""
         use_graph = self.graph_runner.can_use_cuda_graph(batch)
@@ -1541,13 +1550,14 @@ class Engine:
         next_tokens_gpu = self.sampler.sample(batch_logits, args).to(torch.int32)
         lp_host = self.sampler.lp_end(lp_state, next_tokens_gpu) if lp_state is not None else None
         pr_host = self.probe_host(batch.size) if not batch.is_prefill else None
+        ph_host = self.probe_h_host(batch.size) if not batch.is_prefill else None
         next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
         copy_done_event = torch.cuda.Event()
         copy_done_event.record(self.stream)
         if spec_prefill:
             # after the D2H is queued: the drain waits for the copy only, while the draft's work overlaps it
             self.spec.on_prefill(batch, next_tokens_gpu)
-        return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event, lp_host, pr_host)
+        return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event, lp_host, pr_host, ph_host)
 
     @torch.inference_mode()
     def _warmup_prefill(self) -> None:
