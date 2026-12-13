@@ -23,6 +23,7 @@ class SpecForwardOutput(NamedTuple):
     copy_done_event: torch.cuda.Event
     emitted_cpu: torch.Tensor            # [bs] accepted drafts, 0..k
     lp: torch.Tensor | None = None       # [bs, k+1, 1+2k'] host logprob rows when a request asked
+    pr: torch.Tensor | None = None       # [bs, k+1, 2] host probe scores per row
 
 
 class SpecRuntime(Protocol):

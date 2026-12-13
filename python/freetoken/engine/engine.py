@@ -517,6 +517,7 @@ class ForwardOutput(NamedTuple):
     next_tokens_cpu: torch.Tensor
     copy_done_event: torch.cuda.Event
     lp: torch.Tensor | None = None   # [bs, 1+2k] host logprob rows, only when a request asked
+    pr: torch.Tensor | None = None   # [bs, 2] host probe scores of the rows' residual streams, when FT_PROBE is set
 
 
 class Engine:
@@ -1503,6 +1504,15 @@ class Engine:
         fixed, per_token = self.spec.budget(config)
         return fixed, per_token * config.page_size
 
+    def probe_host(self, rows: int):
+        """Pinned host copy of the first `rows` probe scores the model's forward wrote; None when no probe is loaded."""
+        buf = getattr(getattr(self.model, "model", None), "_probe_buf", None)
+        if buf is None or rows > buf.shape[0]:
+            return None
+        host = torch.empty((rows, 2), dtype=torch.float32, pin_memory=True)
+        host.copy_(buf[:rows], non_blocking=True)
+        return host
+
     def forward_logits(self, batch: Batch) -> torch.Tensor:
         """The batch's logits from its captured graph, or eagerly when none fits."""
         use_graph = self.graph_runner.can_use_cuda_graph(batch)
@@ -1530,13 +1540,14 @@ class Engine:
         lp_state = self.sampler.lp_begin(batch_logits, args.lp_k) if args.lp_k >= 0 else None
         next_tokens_gpu = self.sampler.sample(batch_logits, args).to(torch.int32)
         lp_host = self.sampler.lp_end(lp_state, next_tokens_gpu) if lp_state is not None else None
+        pr_host = self.probe_host(batch.size) if not batch.is_prefill else None
         next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
         copy_done_event = torch.cuda.Event()
         copy_done_event.record(self.stream)
         if spec_prefill:
             # after the D2H is queued: the drain waits for the copy only, while the draft's work overlaps it
             self.spec.on_prefill(batch, next_tokens_gpu)
-        return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event, lp_host)
+        return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event, lp_host, pr_host)
 
     @torch.inference_mode()
     def _warmup_prefill(self) -> None:

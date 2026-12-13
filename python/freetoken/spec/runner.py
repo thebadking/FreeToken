@@ -124,13 +124,14 @@ class SpecRunner:
         else:
             out, emitted = reject(logits, drafts, sample_args, engine.sampler)
         lp_host = engine.sampler.lp_end(lp_state, out).view(bs, width, -1) if lp_state is not None else None
+        pr_host = engine.probe_host(bs * width)
         host = self._host[:bs]
         host.copy_(torch.cat([out, emitted.unsqueeze(1)], dim=1), non_blocking=True)
         copy_done = torch.cuda.Event()
         copy_done.record(engine.stream)
         # after the D2H is queued: the drain waits for the copy only, while the draft's work overlaps it
         self.proposer.post_verify(batch, out, emitted)
-        return SpecForwardOutput(out, host[:, :width], copy_done, host[:, width], lp_host)
+        return SpecForwardOutput(out, host[:, :width], copy_done, host[:, width], lp_host, pr_host.view(bs, width, 2) if pr_host is not None else None)
 
     def release(self, req: Req) -> None:
         self.proposer.release(req)

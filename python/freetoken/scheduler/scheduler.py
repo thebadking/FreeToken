@@ -135,6 +135,11 @@ class Scheduler(SchedulerIOMixin):
         # 8-grams already seen in this request's output, switch on the soft </think> bias for that request, so the model leaves its loop and acts.
         self._lb = None
         self._pend_path = os.environ.get("FT_PEND_LOG"); self._pend_f = None
+        self._probe_path = os.environ.get("FT_PROBE_LOG"); self._probe_f = None
+        if self._probe_path:
+            vocab = self.tokenizer.get_vocab(); self._pr_pure = {i for t, i in vocab.items() if len(t) >= 2 and set(t) == {"\u010a"}}
+            self._pr_merged = {i for t, i in vocab.items() if "\u010a\u010a" in t and i not in self._pr_pure}
+            logger.warning("probe trace on: %s (%d pure, %d merged paragraph tokens)", self._probe_path, len(self._pr_pure), len(self._pr_merged))
         if self._pend_path:
             self._pend_end = self.tokenizer.convert_tokens_to_ids("</think>"); logger.warning("p(</think>) trace on: %s", self._pend_path)
         # Stall detector: the last 12 reasoning lines are >= 60% bare announcements of an action ("Let me do it", "OK", "Running"). The model has already
@@ -353,6 +358,7 @@ class Scheduler(SchedulerIOMixin):
         batch, output = last_data[0].batch, last_data[1]
         _, next_tokens_cpu, copy_done = output[:3]
         lp_host = output[3] if len(output) > 3 else None
+        pr_host = output[4] if len(output) > 4 else None
         copy_done.synchronize()
         # tokens are on the host from here: the per-request timings' token stamps
         now = time.perf_counter()
@@ -389,7 +395,7 @@ class Scheduler(SchedulerIOMixin):
                         # are freed below/already; shipping this token would append past the
                         # client's terminal reply.
                         continue
-                    msg, _ = self._commit_tokens(req, next_tokens_cpu[i : i + 1], lp_host[i : i + 1] if lp_host is not None else None)
+                    msg, _ = self._commit_tokens(req, next_tokens_cpu[i : i + 1], lp_host[i : i + 1] if lp_host is not None else None, pr_host[i : i + 1] if pr_host is not None else None)
                     req.stats.stamp_token(now)
                     reply.append(msg)
                     # a timings_per_token request gets the snapshot on every reply, growing
@@ -454,7 +460,7 @@ class Scheduler(SchedulerIOMixin):
             assert not req.aborted, "a verify batch drained an aborted request"
             cached = req.cached_len
             emitted = int(output.emitted_cpu[i])
-            msg, n = self._commit_tokens(req, output.next_tokens_cpu[i, : emitted + 1], output.lp[i, : emitted + 1] if output.lp is not None else None)
+            msg, n = self._commit_tokens(req, output.next_tokens_cpu[i, : emitted + 1], output.lp[i, : emitted + 1] if output.lp is not None else None, output.pr[i, : emitted + 1] if output.pr is not None else None)
             # k drafts were proposed; the step hands _commit_tokens the emitted accepted
             # drafts plus the target's own token, so when a stop lands on a draft every
             # committed token is an accepted draft: count min(n, emitted), with n already
@@ -485,6 +491,11 @@ class Scheduler(SchedulerIOMixin):
             self._free_req_resources(req)
             new_finished_reqs.add(req)
         return sum(counts)
+
+    def _probe_log(self, req: Req, sc: List[float], pure: bool) -> None:
+        if self._probe_f is None: self._probe_f = open(self._probe_path, "a", buffering=1)
+        import json as _j, time as _t
+        self._probe_f.write(_j.dumps({"t": round(_t.time(), 2), "uid": getattr(req, "uid", None), "n": req.input_ids.numel() - req.prompt_len, "run": round(sc[0], 4), "fil": round(sc[1], 4), "pure": pure}) + "\n")
 
     def _pend_log(self, req: Req, committed: List[int]) -> None:
         if self._pend_end in committed: req._pend_closed = True
@@ -553,14 +564,17 @@ class Scheduler(SchedulerIOMixin):
             req._lb_active = False; req._lb_low = 0; sp.frequency_penalty = 0.0; sp.presence_penalty = 0.0
             logger.warning("loop breaker released: uid %s at %d tokens after %d, novelty %.2f", getattr(req, "uid", "?"), n_out, n_out - req._lb_since, nov)
 
-    def _commit_tokens(self, req: Req, tokens: torch.Tensor, lp: torch.Tensor | None = None) -> Tuple[DetokenizeMsg, int]:
+    def _commit_tokens(self, req: Req, tokens: torch.Tensor, lp: torch.Tensor | None = None, pr: torch.Tensor | None = None) -> Tuple[DetokenizeMsg, int]:
         """Append sampled tokens in order until one finishes the request; returns the reply and how many tokens were committed."""
         params = req.sampling_params
         committed: List[int] = []
         finished, finish_reason, matched_stop = False, None, None
         for j in range(tokens.numel()):
+            prev_tok = int(req.input_ids[-1].item()) if (pr is not None and self._probe_path) else -1
             req.append_host(tokens[j : j + 1])
             token = int(tokens[j].item())
+            if pr is not None and self._probe_path and j < pr.shape[0] and (token in self._pr_pure or prev_tok in self._pr_merged):
+                self._probe_log(req, pr[j].tolist(), token in self._pr_pure)
             committed.append(token)
             if self._lb is not None and j == tokens.numel() - 1: self._loop_check(req, committed)
             if self._pend_path and j == tokens.numel() - 1: self._pend_log(req, committed)

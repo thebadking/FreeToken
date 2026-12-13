@@ -110,6 +110,14 @@ class Qwen4ExpModel(BaseOP):
         self._ple = tuple(layer.ple for layer in self.layers.op_list if layer.ple is not None)
         # optional Adaptive-Looped-Qwen4 runtime (FT_LOOP_CKPT); plain object, never an OP child
         self._loop = LoopRuntime.from_env()
+        # optional reasoning-filler probe (FT_PROBE=npz with w [streams*hidden, 2], b [2], layer): scores each decode row's residual streams after one layer
+        self._probe_layer = -1
+        _pp = os.environ.get("FT_PROBE")
+        if _pp:
+            import numpy as _np
+            _z = _np.load(_pp); _dev = torch.device("cuda", torch.cuda.current_device())
+            self._probe_layer = int(_z["layer"]); self._probe_w = torch.tensor(_z["w"], dtype=torch.float32, device=_dev)
+            self._probe_b = torch.tensor(_z["b"], dtype=torch.float32, device=_dev); self._probe_buf = torch.zeros(512, 2, dtype=torch.float32, device=_dev)
 
     @property
     def ple_layers(self) -> List[PLELayer]:
@@ -135,6 +143,8 @@ class Qwen4ExpModel(BaseOP):
                     hidden = loop.run_core(self.layers.op_list, hidden, batch, get_global_ctx())
                 continue
             hidden = layer.forward(hidden, batch)
+            if i == self._probe_layer and not batch.is_prefill and hidden.shape[0] <= 512:
+                self._probe_buf[: hidden.shape[0]] = hidden.float() @ self._probe_w + self._probe_b
             if i in wanted:
                 features.layer_output(i, hidden, num_streams=self.hc_count)
         if meta is not None and meta.is_verify:
