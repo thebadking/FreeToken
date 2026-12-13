@@ -138,6 +138,22 @@ class Scheduler(SchedulerIOMixin):
         self._pending_flush: Tuple[FlushCacheBackendMsg, float] | None = None
         self.tokenizer = load_tokenizer(config.model_path)
         self.eos_token_ids = load_eos_token_ids(config.model_path, self.tokenizer)
+        # FT_BAN_CJK=1: never sample a token that renders CJK ideographs, kana, hangul, CJK or fullwidth punctuation, or that starts such a character as a partial UTF-8 fragment.
+        if os.environ.get("FT_BAN_CJK"):
+            _bs = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256)); _cs = _bs[:]; _n = 0
+            for _b in range(256):
+                if _b not in _bs: _bs.append(_b); _cs.append(256 + _n); _n += 1
+            _u2b = {chr(c): b for b, c in zip(_bs, _cs)}
+            def _is_cjk(cp): return 0x3000 <= cp <= 0x30FF or 0x3400 <= cp <= 0x4DBF or 0x4E00 <= cp <= 0x9FFF or 0xAC00 <= cp <= 0xD7AF or 0xFF00 <= cp <= 0xFFEF or 0x3100 <= cp <= 0x31FF or 0x20000 <= cp <= 0x2FA1F
+            _ban = []
+            for _t, _i in self.tokenizer.get_vocab().items():
+                try: _raw = bytes(_u2b[c] for c in _t)
+                except KeyError: continue
+                try: _txt = _raw.decode("utf-8"); _bad = any(_is_cjk(ord(c)) for c in _txt)
+                except UnicodeDecodeError: _bad = len(_raw) > 0 and 0xE3 <= _raw[0] <= 0xED
+                if _bad: _ban.append(_i)
+            self.engine.sampler.ban_ids = torch.tensor(sorted(_ban), dtype=torch.long, device=self.engine.sampler.device)
+            logger.warning("FT_BAN_CJK on: %d tokens banned", len(_ban))
         # Loop breaker: FT_LOOP_BREAK="window,threshold,min_tokens" (e.g. 384,0.6,600). When the last `window` reasoning tokens are >= threshold made of
         # 8-grams already seen in this request's output, switch on the soft </think> bias for that request, so the model leaves its loop and acts.
         self._lb = None

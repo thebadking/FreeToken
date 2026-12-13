@@ -87,6 +87,11 @@ class Sampler:
     device: torch.device
     vocab_size: int
     think_ids: tuple[int, int] | None = None  # (<think>, </think>) token ids
+    ban_ids: torch.Tensor | None = None  # token ids that can never be sampled (FT_BAN_CJK)
+
+    def _ban(self, logits: torch.Tensor) -> torch.Tensor:
+        if self.ban_ids is None: return logits
+        logits = logits.float().clone(); logits.index_fill_(1, self.ban_ids, float("-inf")); return logits
 
     def _think_state(self, req) -> torch.Tensor | None:
         """Per-request reasoning counter, created on first use. Closed from the start when the prompt does not end inside an open <think> (thinking off, or a template that closes it)."""
@@ -182,6 +187,7 @@ class Sampler:
     @nvtx_annotate("Sampler")
     def sample(self, logits: torch.Tensor, args: BatchSamplingArgs) -> torch.Tensor:
         with torch.cuda.nvtx.range("Sampler"):
+            logits = self._ban(logits)
             if args.pend_rows: self._pend_accum(logits, args.pend_rows, 1)
             if args.penalties or args.budgets or args.spirals:
                 logits = logits.float().clone()
@@ -215,6 +221,7 @@ class Sampler:
         """
         bs, k = drafts.shape
         width = k + 1
+        logits = self._ban(logits)
         if args.pend_rows: self._pend_accum(logits, args.pend_rows, width)
         if args.penalties:
             logits = self._penalize_rows(logits, args, drafts)
@@ -238,6 +245,7 @@ class Sampler:
             return None
         sampling = sampling_module()
         width = drafts.shape[1] + 1
+        logits = self._ban(logits)
         if args.penalties:
             logits = self._penalize_rows(logits, args, drafts)
         if args.budgets or args.spirals:
