@@ -163,6 +163,14 @@ class Scheduler(SchedulerIOMixin):
         self._probe_act = None
         # FT_STALL_PEN="thr,k,n,freq,pres": while the probe filler head is >= thr on k of the last n paragraph breaks, apply a frequency/presence penalty (counts restart at the fire); released when the evidence drops
         self._stall_pen = None
+        self._stall_damp = []
+        if os.environ.get("FT_STALL_DAMP"):
+            _ids = set()
+            for _w in os.environ["FT_STALL_DAMP"].split(","):
+                for _v in (_w, " " + _w):
+                    _e = self.tokenizer.encode(_v, add_special_tokens=False)
+                    if len(_e) == 1: _ids.add(_e[0])   # whole-word tokens only: a split word would damp its generic first piece (e.g. "re")
+            self._stall_damp = sorted(_ids); logger.warning("stall damp tokens: %s", [self.tokenizer.decode([i]) for i in self._stall_damp])
         _sp_env = os.environ.get("FT_STALL_PEN")
         if _sp_env:
             _a = _sp_env.split(","); self._stall_pen = (float(_a[0]), int(_a[1]), int(_a[2]), float(_a[3]), float(_a[4])); logger.warning("stall penalty on: thr %s, %s of last %s, freq %s pres %s", *_a)
@@ -551,6 +559,9 @@ class Scheduler(SchedulerIOMixin):
             on = sum(hs) >= k; spp = req.sampling_params
             if on and not getattr(req, "_sp_on", False):
                 req._sp_on = True; spp.frequency_penalty = fq; spp.presence_penalty = ps; req.output_token_counts = None
+                if self._stall_damp:   # seed the stall-specific tokens as already used PEN_CAP times: they start at the full capped penalty
+                    c = torch.zeros(self.engine.vocab_size if hasattr(self.engine, "vocab_size") else len(self.tokenizer), dtype=torch.int32, device=self.device)
+                    c[self._stall_damp] = int(os.environ.get("FT_PEN_CAP", "16") or 16); req.output_token_counts = c
                 logger.warning("stall penalty on: uid %s at %d tokens, %d of last %d breaks", _ptag(req), req.input_ids.numel() - req.prompt_len, sum(hs), len(hs))
             elif not on and getattr(req, "_sp_on", False):
                 req._sp_on = False; spp.frequency_penalty = 0.0; spp.presence_penalty = 0.0
