@@ -153,6 +153,27 @@ class Scheduler(SchedulerIOMixin):
                 except UnicodeDecodeError: _bad = len(_raw) > 0 and 0xE3 <= _raw[0] <= 0xED
                 if _bad: _ban.append(_i)
             self.engine.sampler.ban_ids = torch.tensor(sorted(_ban), dtype=torch.long, device=self.engine.sampler.device)
+        def _word_ids(words):
+            out = set()
+            for w in words:
+                for v in (w, " " + w):
+                    e = self.tokenizer.encode(v, add_special_tokens=False)
+                    if len(e) == 1: out.add(e[0])
+            return torch.tensor(sorted(out), dtype=torch.long, device=self.engine.sampler.device) if out else None
+        if os.environ.get("FT_GAG_BAN"):
+            _sp = self.engine.sampler; _single, _pairs = [], {}
+            for _w in os.environ["FT_GAG_BAN"].split(","):
+                for _v in (_w, " " + _w):
+                    _e = self.tokenizer.encode(_v, add_special_tokens=False)
+                    if len(_e) == 1: _single.append(_e[0])
+                    elif len(_e) == 2: _pairs.setdefault(_e[1], []).append(_e[0])
+            _sp.gag_ban = torch.tensor(sorted(set(_single)), dtype=torch.long, device=_sp.device) if _single else None
+            _sp.gag_pairs = [(torch.tensor(sorted(set(v)), dtype=torch.long, device=_sp.device), k) for k, v in _pairs.items()]
+            logger.warning("thinking gag, never: %s; second pieces cut: %s", [self.tokenizer.decode([i]) for i in _single], [(self.tokenizer.decode(v), self.tokenizer.decode([k])) for k, v in _pairs.items()])
+        if os.environ.get("FT_GAG_REPEAT"):
+            _w, _g = os.environ["FT_GAG_REPEAT"].split(":")
+            self.engine.sampler.gag_hmm = _word_ids(_w.split(",")); self.engine.sampler.gag_gap = int(_g)
+            logger.warning("thinking gag, no repeat within %s tokens: %s", _g, [self.tokenizer.decode([i]) for i in self.engine.sampler.gag_hmm.tolist()])
             logger.warning("FT_BAN_CJK on: %d tokens banned", len(_ban))
         # Loop breaker: FT_LOOP_BREAK="window,threshold,min_tokens" (e.g. 384,0.6,600). When the last `window` reasoning tokens are >= threshold made of
         # 8-grams already seen in this request's output, switch on the soft </think> bias for that request, so the model leaves its loop and acts.

@@ -25,6 +25,8 @@ class BatchSamplingArgs:
     spirals: list[tuple[int, torch.Tensor, int, float]] = field(default_factory=list)
     # every row whose reasoning is tracked, so each counter advances once per committed token
     think_rows: dict[int, torch.Tensor] = field(default_factory=dict)
+    # (row, req.think_state) for rows under the thinking gag (FT_GAG_BAN / FT_GAG_REPEAT)
+    gags: list[tuple[int, torch.Tensor]] = field(default_factory=list)
     # row -> req.pend_state [sum, max, count] of the model's own p(</think>) at that row's first position (FT_PEND_LOG diagnostics only)
     pend_rows: dict[int, torch.Tensor] = field(default_factory=dict)
     # largest requested logprobs top-k in the batch; -1 when no row asks
@@ -88,6 +90,10 @@ class Sampler:
     device: torch.device
     vocab_size: int
     think_ids: tuple[int, int] | None = None  # (<think>, </think>) token ids
+    gag_ban: torch.Tensor | None = None   # token ids never sampled while thinking (FT_GAG_BAN)
+    gag_hmm: torch.Tensor | None = None   # token ids that may not recur within gag_gap tokens while thinking (FT_GAG_REPEAT=words:gap)
+    gag_gap: int = 0
+    gag_pairs: list = field(default_factory=list)   # (prev-token ids, banned next id): a word split in two pieces is cut at its second piece
     ban_ids: torch.Tensor | None = None  # token ids that can never be sampled (FT_BAN_CJK)
 
     def _ban(self, logits: torch.Tensor) -> torch.Tensor:
@@ -102,7 +108,7 @@ class Sampler:
             last_start = int(((ids == start).nonzero().max()) if (ids == start).any() else -1)
             last_end = int(((ids == end).nonzero().max()) if (ids == end).any() else -1)
             closed = 0 if last_start > last_end else 1
-            req.think_state = torch.tensor([0, closed], dtype=torch.int32, device=self.device)
+            req.think_state = torch.tensor([0, closed, 99, -1], dtype=torch.int32, device=self.device)
         return req.think_state
 
     def prepare(self, batch: Batch) -> BatchSamplingArgs:
@@ -133,6 +139,7 @@ class Sampler:
         budgets = []
         spirals = []
         think_rows = {}
+        gags = []
         pend_rows = {}
         for row, req in enumerate(batch.reqs):
             p = req.sampling_params
@@ -146,6 +153,8 @@ class Sampler:
                 if p.spiral_start and p.spiral_max > 0:
                     spirals.append((row, self._think_state(req), p.spiral_start, p.spiral_max))
                     think_rows[row] = req.think_state
+            if (self.gag_ban is not None or self.gag_hmm is not None or self.gag_pairs) and self.think_ids is not None and req.can_decode:
+                gags.append((row, self._think_state(req))); think_rows[row] = req.think_state
             if not (p.presence_penalty or p.frequency_penalty) or not req.can_decode:
                 continue
             if req.output_token_counts is None:
@@ -156,7 +165,7 @@ class Sampler:
                 (row, req.output_token_counts, p.presence_penalty, p.frequency_penalty)
             )
         if all(is_greedy):
-            return BatchSamplingArgs(temperatures=None, penalties=penalties, budgets=budgets, spirals=spirals, think_rows=think_rows, pend_rows=pend_rows)
+            return BatchSamplingArgs(temperatures=None, penalties=penalties, budgets=budgets, spirals=spirals, think_rows=think_rows, pend_rows=pend_rows, gags=gags)
 
         MIN_P = MIN_T = 1e-6
         # Greedy outputs are selected explicitly in sample(); use neutral sampling
@@ -182,7 +191,7 @@ class Sampler:
             make_device_tensor(is_greedy, torch.bool, self.device) if any(is_greedy) else None
         )
         return BatchSamplingArgs(
-            temperatures, top_k=top_k, top_p=top_p, min_p=min_p, greedy_mask=greedy_mask, penalties=penalties, budgets=budgets, spirals=spirals, think_rows=think_rows, pend_rows=pend_rows
+            temperatures, top_k=top_k, top_p=top_p, min_p=min_p, greedy_mask=greedy_mask, penalties=penalties, budgets=budgets, spirals=spirals, think_rows=think_rows, pend_rows=pend_rows, gags=gags
         )
 
     @nvtx_annotate("Sampler")
@@ -190,11 +199,11 @@ class Sampler:
         with torch.cuda.nvtx.range("Sampler"):
             logits = self._ban(logits)
             if args.pend_rows: self._pend_accum(logits, args.pend_rows, 1)
-            if args.penalties or args.budgets or args.spirals:
+            if args.penalties or args.budgets or args.spirals or args.gags:
                 logits = logits.float().clone()
             for row, counts, presence, frequency in args.penalties:
                 logits[row] -= frequency * (counts.clamp(max=PEN_CAP) if PEN_CAP else counts) + presence * (counts > 0)
-            if args.budgets or args.spirals:
+            if args.budgets or args.spirals or args.gags:
                 self._force_think_end(logits, args, None)
             if args.temperatures is None:  # greedy sampling
                 tokens = torch.argmax(logits, dim=-1)
@@ -226,7 +235,7 @@ class Sampler:
         if args.pend_rows: self._pend_accum(logits, args.pend_rows, width)
         if args.penalties:
             logits = self._penalize_rows(logits, args, drafts)
-        if args.budgets or args.spirals:
+        if args.budgets or args.spirals or args.gags:
             logits = self._force_think_end(logits.float().clone() if not args.penalties else logits, args, drafts)
         if args.temperatures is None:
             return torch.argmax(logits, dim=-1)
@@ -249,7 +258,7 @@ class Sampler:
         logits = self._ban(logits)
         if args.penalties:
             logits = self._penalize_rows(logits, args, drafts)
-        if args.budgets or args.spirals:
+        if args.budgets or args.spirals or args.gags:
             logits = self._force_think_end(logits.float().clone() if not args.penalties else logits, args, drafts)
         top = None if args.greedy_mask is None else torch.argmax(logits, dim=-1, keepdim=True)
         probs = sampling.softmax(logits.float(), args.temperatures.repeat_interleave(width), enable_pdl=is_sm90_supported())
@@ -279,6 +288,10 @@ class Sampler:
         """Count ``tokens`` just committed to a request's reasoning and note a closing </think>."""
         state[0] += tokens.numel()
         state[1] = torch.maximum(state[1], (tokens == self.think_ids[1]).any().to(state.dtype))
+        if state.numel() > 3 and tokens.numel(): state[3] = tokens[-1].to(state.dtype)
+        if self.gag_hmm is not None and state.numel() > 2:
+            n = tokens.numel(); pos = torch.isin(tokens.long(), self.gag_hmm).long() * torch.arange(1, n + 1, device=tokens.device); p = pos.max()
+            state[2] = torch.where(p > 0, n - p, (state[2] + n).clamp(max=99)).to(state.dtype)   # tokens since the last gagged repeat word
 
     def _force_think_end(self, logits: torch.Tensor, args: BatchSamplingArgs, drafts: torch.Tensor | None) -> torch.Tensor:
         """Once a request has spent its reasoning budget without closing, leave </think> as the only token its row can sample. Verify rows see the drafts before them as committed, so a draft that missed the forced token is rejected."""
@@ -308,6 +321,28 @@ class Sampler:
             bias = torch.where(over <= span, gentle * over / span, gentle + (max_bias - gentle) * frac2 * frac2)
             bias = torch.where(closed, torch.zeros_like(bias), bias)
             logits[row * width : (row + 1) * width, end] += bias
+        for row, state in args.gags:
+            closed = state[1] > 0
+            if drafts is not None and width > 1:
+                seen = torch.cat([offs.new_zeros(1), (drafts[row] == end).cumsum(0)]) > 0
+                closed = closed | seen
+            block = logits[row * width : (row + 1) * width]
+            if self.gag_ban is not None:
+                block[:, self.gag_ban] = torch.where(closed.unsqueeze(1), block[:, self.gag_ban], torch.full_like(block[:, self.gag_ban], float("-inf")))
+            for prev_ids, nxt in self.gag_pairs:
+                prev = torch.stack([state[3].long() if j == 0 else drafts[row][j - 1].long() for j in range(width)]) if drafts is not None and width > 1 else state[3].long().reshape(1)
+                hit = torch.isin(prev, prev_ids) & ~closed
+                block[:, nxt] = torch.where(hit, torch.full_like(block[:, nxt], float("-inf")), block[:, nxt])
+            if self.gag_hmm is not None:
+                since = []
+                for j in range(width):
+                    d = (state[2] + j).long()
+                    if drafts is not None and j > 0:
+                        p = (torch.isin(drafts[row][:j].long(), self.gag_hmm).long() * torch.arange(1, j + 1, device=logits.device)).max()
+                        d = torch.where(p > 0, j - p, d)
+                    since.append(d)
+                gate = (torch.stack(since) < self.gag_gap) & ~closed
+                block[:, self.gag_hmm] = torch.where(gate.unsqueeze(1), torch.full_like(block[:, self.gag_hmm], float("-inf")), block[:, self.gag_hmm])
         return logits
 
     def _penalize_rows(self, logits: torch.Tensor, args: BatchSamplingArgs, drafts: torch.Tensor) -> torch.Tensor:
